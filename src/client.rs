@@ -1,5 +1,5 @@
-use std::error::Error as _;
 use std::fmt;
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_WAIT: Duration = Duration::from_millis(2000);
 const BACKOFF: Duration = Duration::from_millis(250);
 const JITTER_MS: u32 = 250;
+const MAX_BODY: usize = 64 * 1024;
 
 #[derive(Clone)]
 enum Key {
@@ -37,6 +38,7 @@ impl fmt::Debug for Key {
 }
 
 /// Makes a [`Client`]. Start with [`Client::builder`].
+#[must_use = "a Builder does nothing until build() is called"]
 pub struct Builder {
     url: String,
     key: Key,
@@ -49,7 +51,7 @@ pub struct Builder {
 impl fmt::Debug for Builder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Builder")
-            .field("url", &self.url)
+            .field("url", &shown_url(&self.url))
             .field("key", &self.key)
             .field("timeout", &self.timeout)
             .field("attempts", &self.attempts)
@@ -95,7 +97,8 @@ impl Builder {
     }
 
     /// Trust the CA certificates in this PEM instead of the system's, for a
-    /// server with a private CA. Can be called more than once.
+    /// server with a private CA. Can be called more than once. A PEM with no
+    /// certificate in it is refused at build time, never ignored.
     pub fn add_root_pem(mut self, pem: impl AsRef<[u8]>) -> Self {
         self.roots.push(pem.as_ref().to_vec());
         self
@@ -110,6 +113,11 @@ impl Builder {
     /// fragment), `key` (not `vtn_` followed by printable ASCII, or the
     /// environment variable unset), `timeout`, `attempts` or `deadline` (zero),
     /// `root_pem` (no certificate in it) or `tls` (no TLS configuration).
+    ///
+    /// The client builds its own transport, so no process-wide HTTP or TLS
+    /// setting can weaken certificate checks. An `http` URL, allowed only on
+    /// loopback, never goes through a proxy, so the key is never sent in
+    /// clear text to one.
     pub fn build(self) -> Result<Client, ArgError> {
         let url = events_url(&self.url).ok_or(ArgError::new("url"))?;
         let key = match self.key {
@@ -129,6 +137,9 @@ impl Builder {
         let mut http = reqwest::Client::builder()
             .redirect(Policy::none())
             .user_agent(USER_AGENT);
+        if url.starts_with("http:") {
+            http = http.no_proxy();
+        }
         let own_roots = !self.roots.is_empty();
         if own_roots {
             let mut certs = Vec::new();
@@ -156,9 +167,12 @@ impl Builder {
 
 /// A Vitnum client. Cheap to clone and safe to share between tasks.
 ///
-/// Redirects are never followed. Proxies are taken from the `HTTPS_PROXY`,
-/// `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables and, on
-/// macOS and Windows, the system settings, as `reqwest` does.
+/// Redirects are never followed. For an `https` URL, proxies are taken from
+/// the `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` environment variables (upper
+/// or lower case) and, on macOS and Windows, the system settings, as
+/// `reqwest` does; only `http` and `https` proxies are supported, and any
+/// other gives `Unavailable` with reason `config`. An `http` URL never uses a
+/// proxy.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -196,6 +210,23 @@ pub struct Receipt {
     pub stream: Option<String>,
     /// How the content was recorded, when the server says.
     pub content_mode: Option<String>,
+}
+
+impl Receipt {
+    /// A receipt without `stream` or `content_mode`, for tests and mocks.
+    pub fn new(
+        event_id: impl Into<String>,
+        sequence_num: u64,
+        event_hash: impl Into<String>,
+    ) -> Self {
+        Receipt {
+            event_id: event_id.into(),
+            sequence_num,
+            event_hash: event_hash.into(),
+            stream: None,
+            content_mode: None,
+        }
+    }
 }
 
 enum Step {
@@ -241,7 +272,16 @@ impl Client {
                 u.saturating_duration_since(Instant::now())
             });
             let timeout = self.timeout.min(left).max(Duration::from_millis(1));
-            match self.attempt(&auth, body.clone(), timeout).await {
+            // One wall-clock limit for the whole attempt: connect, TLS, request
+            // and every byte of the answer.
+            let step = match tokio::time::timeout(timeout, self.attempt(&auth, body.clone())).await
+            {
+                Ok(step) => step,
+                Err(elapsed) => {
+                    Step::Retry(Reason::Timeout, Some(Arc::new(elapsed)), BACKOFF + jitter())
+                }
+            };
+            match step {
                 Step::Done(result) => return result,
                 Step::Retry(reason, source, wait) => {
                     if n < self.attempts && until.is_none_or(|u| Instant::now() + wait < u) {
@@ -265,13 +305,12 @@ impl Client {
         Some(value)
     }
 
-    async fn attempt(&self, auth: &HeaderValue, body: Vec<u8>, timeout: Duration) -> Step {
+    async fn attempt(&self, auth: &HeaderValue, body: Vec<u8>) -> Step {
         let sent = self
             .http
             .post(&self.url)
             .header(AUTHORIZATION, auth.clone())
             .header(CONTENT_TYPE, "application/json")
-            .timeout(timeout)
             .body(body)
             .send()
             .await;
@@ -281,14 +320,32 @@ impl Client {
         };
         let status = response.status().as_u16();
         let wait = retry_after(response.headers().get(RETRY_AFTER));
-        match response.bytes().await {
-            Ok(bytes) => answer(status, wait, &bytes),
+        match limited(response).await {
+            Ok(body) => answer(status, wait, body.as_deref()),
             Err(e) => transport(e),
         }
     }
 }
 
-fn answer(status: u16, wait: Duration, body: &[u8]) -> Step {
+// The body, or None when it is larger than MAX_BODY.
+async fn limited(mut response: reqwest::Response) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_BODY as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_BODY {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
+fn answer(status: u16, wait: Duration, body: Option<&[u8]>) -> Step {
     let result = match status {
         200 | 201 => {
             receipt(&decoded(body)).ok_or_else(|| unavailable(Reason::MalformedReceipt, None))
@@ -301,10 +358,16 @@ fn answer(status: u16, wait: Duration, body: &[u8]) -> Step {
                 (Some(Value::String(e)), Some(Value::String(field)), Some(Value::String(code)))
                     if e == "invalid_event" =>
                 {
-                    Err(Error::InvalidEvent {
-                        field: field.clone(),
-                        code: code.clone(),
-                    })
+                    match clean(field) {
+                        Some(field) => Err(Error::InvalidEvent {
+                            field: field.to_owned(),
+                            code: clean(code).unwrap_or(UNKNOWN).to_owned(),
+                        }),
+                        None => Err(Error::Refused {
+                            status: 400,
+                            code: UNKNOWN.to_owned(),
+                        }),
+                    }
                 }
                 _ => Err(refused(400, &map)),
             }
@@ -323,7 +386,7 @@ fn answer(status: u16, wait: Duration, body: &[u8]) -> Step {
 fn transport(e: reqwest::Error) -> Step {
     let lasting = if tls(&e) {
         Some(Reason::Tls)
-    } else if e.is_builder() {
+    } else if e.is_builder() || unsupported_proxy(&e) {
         Some(Reason::Config)
     } else {
         None
@@ -333,27 +396,55 @@ fn transport(e: reqwest::Error) -> Step {
     } else {
         Reason::Connection
     };
-    let source: Source = Arc::new(e);
+    let source: Source = Arc::new(e.without_url());
     match lasting {
         Some(reason) => Step::Done(Err(unavailable(reason, Some(source)))),
         None => Step::Retry(retry, Some(source), BACKOFF + jitter()),
     }
 }
 
-// rustls errors reach us wrapped in io::Error, sometimes twice, and
-// io::Error::source() skips the error it wraps, so look inside with get_ref()
-// as well.
+// A rustls error anywhere in the chain. If the rustls we link is a different
+// major version from reqwest's, the type check misses, so a connect error with
+// invalid data (which is how a failed handshake surfaces) counts too.
 fn tls(e: &reqwest::Error) -> bool {
-    e.source().is_some_and(rustls_in)
+    tls_in(e, e.is_connect())
 }
 
-fn rustls_in(err: &(dyn std::error::Error + 'static)) -> bool {
-    err.is::<rustls::Error>()
-        || err
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-            .is_some_and(|inner| rustls_in(inner))
-        || err.source().is_some_and(rustls_in)
+fn tls_in(e: &(dyn std::error::Error + 'static), connect: bool) -> bool {
+    found(e, &|err| err.is::<rustls::Error>())
+        || (connect && found(e, &|err| io_kind(err) == Some(ErrorKind::InvalidData)))
+}
+
+// hyper-rustls refuses a proxy scheme it cannot speak (socks without
+// reqwest's socks feature) with a plain io::Error naming it.
+fn unsupported_proxy(e: &(dyn std::error::Error + 'static)) -> bool {
+    found(e, &|err| {
+        io_kind(err) == Some(ErrorKind::Other) && err.to_string().starts_with("unsupported scheme")
+    })
+}
+
+fn io_kind(err: &(dyn std::error::Error + 'static)) -> Option<ErrorKind> {
+    err.downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+}
+
+// Whether `hit` holds for an error in the chain below `e`. io::Error::source()
+// skips the error it wraps, so look inside with get_ref() as well.
+fn found(
+    e: &(dyn std::error::Error + 'static),
+    hit: &dyn Fn(&(dyn std::error::Error + 'static)) -> bool,
+) -> bool {
+    e.source()
+        .is_some_and(|err| hit(err) || inside(err, hit) || found(err, hit))
+}
+
+fn inside(
+    err: &(dyn std::error::Error + 'static),
+    hit: &dyn Fn(&(dyn std::error::Error + 'static)) -> bool,
+) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .is_some_and(|inner| hit(inner) || inside(inner, hit) || found(inner, hit))
 }
 
 fn receipt(map: &Map<String, Value>) -> Option<Receipt> {
@@ -367,44 +458,47 @@ fn receipt(map: &Map<String, Value>) -> Option<Receipt> {
     })
 }
 
-fn decoded(body: &[u8]) -> Map<String, Value> {
-    match serde_json::from_slice(body) {
-        Ok(Value::Object(map)) => map,
+fn decoded(body: Option<&[u8]>) -> Map<String, Value> {
+    match body.map(serde_json::from_slice) {
+        Some(Ok(Value::Object(map))) => map,
         _ => Map::new(),
     }
 }
 
+const UNKNOWN: &str = "unknown";
+
+// Server text is passed on only when it is 1-64 printable ASCII characters.
+fn clean(text: &str) -> Option<&str> {
+    ((1..=64).contains(&text.len()) && text.bytes().all(|b| (33..=126).contains(&b)))
+        .then_some(text)
+}
+
 fn refused(status: u16, map: &Map<String, Value>) -> Error {
     let code = match map.get("error") {
-        Some(Value::String(code)) => code.clone(),
-        _ => "unknown".to_owned(),
+        Some(Value::String(code)) => clean(code).unwrap_or(UNKNOWN),
+        _ => UNKNOWN,
     };
-    Error::Refused { status, code }
+    Error::Refused {
+        status,
+        code: code.to_owned(),
+    }
 }
 
 fn unavailable(reason: Reason, source: Option<Source>) -> Error {
     Error::Unavailable { reason, source }
 }
 
-// A leading non-negative integer is seconds; anything else is one second.
+// Seconds when the value is ASCII digits, optionally between spaces;
+// anything else is one second.
 fn retry_after(value: Option<&HeaderValue>) -> Duration {
-    let digits: Vec<u8> = value
-        .map(|v| {
-            v.as_bytes()
-                .iter()
-                .copied()
-                .take_while(u8::is_ascii_digit)
-                .collect()
-        })
+    let text = value
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_matches(' '))
         .unwrap_or_default();
-    if digits.is_empty() {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Duration::from_secs(1);
     }
-    let secs = std::str::from_utf8(&digits)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(u64::MAX);
-    Duration::from_secs(secs)
+    Duration::from_secs(text.parse::<u64>().unwrap_or(u64::MAX))
 }
 
 fn jitter() -> Duration {
@@ -422,6 +516,20 @@ fn events_url(raw: &str) -> Option<String> {
         && url.fragment().is_none();
     (secure && bare && url.has_host())
         .then(|| format!("{}/v1/events", url.as_str().trim_end_matches('/')))
+}
+
+// The URL without user info, query or fragment, for Debug output.
+fn shown_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => "<invalid>".to_owned(),
+    }
 }
 
 fn valid(key: &str) -> bool {
@@ -449,10 +557,18 @@ mod tests {
         assert_eq!(secs(Some("1")), Duration::from_secs(1));
         assert_eq!(secs(Some("0")), Duration::ZERO);
         assert_eq!(secs(Some("3")), Duration::from_secs(3));
-        assert_eq!(secs(Some("2abc")), Duration::from_secs(2));
+        assert_eq!(secs(Some(" 2 ")), Duration::from_secs(2));
+        assert_eq!(secs(Some("2abc")), Duration::from_secs(1));
         assert_eq!(secs(None), Duration::from_secs(1));
+        assert_eq!(secs(Some("")), Duration::from_secs(1));
         assert_eq!(secs(Some("abc")), Duration::from_secs(1));
         assert_eq!(secs(Some("-1")), Duration::from_secs(1));
+        assert_eq!(secs(Some("+1")), Duration::from_secs(1));
+        assert_eq!(secs(Some("1.5")), Duration::from_secs(1));
+        assert_eq!(
+            secs(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+            Duration::from_secs(1)
+        );
         assert_eq!(
             secs(Some("99999999999999999999999")),
             Duration::from_secs(u64::MAX)
@@ -496,6 +612,57 @@ mod tests {
         ] {
             assert_eq!(events_url(raw), None, "{raw}");
         }
+    }
+
+    #[test]
+    fn server_text() {
+        assert_eq!(clean("not_rfc3339"), Some("not_rfc3339"));
+        assert_eq!(clean(&"a".repeat(64)).map(str::len), Some(64));
+        for bad in ["", " ", "a b", "\u{e5}", "a\nb", "\u{7f}"] {
+            assert_eq!(clean(bad), None, "{bad:?}");
+        }
+        assert_eq!(clean(&"a".repeat(65)), None);
+    }
+
+    #[derive(Debug)]
+    struct Outer(std::io::Error);
+
+    impl fmt::Display for Outer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("outer")
+        }
+    }
+
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn tls_chains() {
+        let wrapped = |e: std::io::Error| Outer(std::io::Error::other(e));
+        let rustls = wrapped(std::io::Error::new(
+            ErrorKind::InvalidData,
+            rustls::Error::General("x".into()),
+        ));
+        assert!(tls_in(&rustls, false));
+        let invalid = wrapped(std::io::Error::new(ErrorKind::InvalidData, "bad record"));
+        assert!(tls_in(&invalid, true), "another rustls major");
+        assert!(!tls_in(&invalid, false), "only for connect errors");
+        let refused = wrapped(std::io::Error::from(ErrorKind::ConnectionRefused));
+        assert!(!tls_in(&refused, true));
+        assert_eq!(refused.to_string(), "outer");
+        assert!(unsupported_proxy(&Outer(std::io::Error::other(
+            "unsupported scheme socks5"
+        ))));
+        assert!(!unsupported_proxy(&refused));
+    }
+
+    #[test]
+    fn debug_urls() {
+        assert_eq!(shown_url("https://u:p@h/b?q=1#f"), "https://h/b");
+        assert_eq!(shown_url("not a url u:p@h"), "<invalid>");
     }
 
     #[test]

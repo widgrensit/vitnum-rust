@@ -28,7 +28,10 @@ async fn created() {
     assert_eq!(r.line(), "POST /v1/events HTTP/1.1");
     assert_eq!(r.header("authorization").unwrap(), format!("Bearer {KEY}"));
     assert_eq!(r.header("content-type").unwrap(), "application/json");
-    assert_eq!(r.header("user-agent").unwrap(), "vitnum-rust/0.1.0");
+    assert_eq!(
+        r.header("user-agent").unwrap(),
+        concat!("vitnum-rust/", env!("CARGO_PKG_VERSION"))
+    );
     let body: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(
         body,
@@ -326,6 +329,122 @@ async fn huge_deadline() {
     assert_eq!(server.requests().len(), 2);
 }
 
+fn padded(json: &str, len: usize) -> String {
+    format!("{json}{}", " ".repeat(len - json.len()))
+}
+
+#[tokio::test]
+async fn bodies_up_to_64_kib_are_read() {
+    let (result, _) = send_to(vec![reply(201, &padded(common::RECEIPT, 64 * 1024))]).await;
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn larger_bodies_are_not_read() {
+    let big = padded(common::RECEIPT, 64 * 1024 + 1);
+    let (result, server) = send_to(vec![reply(201, &big)]).await;
+    assert_eq!(shown(&result), "unavailable: malformed_receipt");
+    assert_eq!(server.requests().len(), 1);
+
+    let mut raw = b"HTTP/1.1 200 X\r\nconnection: close\r\n\r\n".to_vec();
+    raw.extend_from_slice(big.as_bytes());
+    let (result, server) = send_to(vec![Reply::Raw(raw)]).await;
+    assert_eq!(shown(&result), "unavailable: malformed_receipt");
+    assert_eq!(server.requests().len(), 1);
+
+    let refusal = padded(r#"{"error":"nope"}"#, 1 << 20);
+    let (result, _) = send_to(vec![reply(404, &refusal)]).await;
+    assert_eq!(shown(&result), "refused: 404 unknown");
+
+    let busy = reply(503, &refusal).header("retry-after", "0");
+    let (result, server) = send_to(vec![busy, ok()]).await;
+    assert!(result.is_ok());
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn server_text_is_checked() {
+    let long = "x".repeat(65);
+    for (status, body, want) in [
+        (
+            400,
+            r#"{"error":"invalid_event","field":"a b","code":"c"}"#.to_owned(),
+            "refused: 400 unknown",
+        ),
+        (
+            400,
+            r#"{"error":"invalid_event","field":"f","code":"\u00e5"}"#.to_owned(),
+            "invalid event: f: unknown",
+        ),
+        (
+            404,
+            format!(r#"{{"error":"{long}"}}"#),
+            "refused: 404 unknown",
+        ),
+        (
+            404,
+            r#"{"error":"a\nb"}"#.to_owned(),
+            "refused: 404 unknown",
+        ),
+        (
+            404,
+            r#"{"error":"not_found"}"#.to_owned(),
+            "refused: 404 not_found",
+        ),
+    ] {
+        let (result, _) = send_to(vec![reply(status, &body)]).await;
+        assert_eq!(shown(&result), want, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn retry_after_two_seconds_is_retried() {
+    let start = Instant::now();
+    let busy = reply(429, "").header("retry-after", " 2 ");
+    let (result, server) = send_to(vec![busy, ok()]).await;
+    assert!(result.is_ok());
+    assert_eq!(server.requests().len(), 2);
+    assert!(start.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn deadline_bounds_a_slow_body() {
+    let server = Server::start(vec![Reply::Dribble]).await;
+    let client = builder(&server.url())
+        .deadline(Duration::from_millis(600))
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let err = client.send(&event()).await.unwrap_err();
+    assert_eq!(err.reason(), Some(Reason::Timeout));
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn receipt_for_mocks() {
+    let r = vitnum::Receipt::new("e1", 3, "h");
+    assert_eq!(
+        (r.event_id.as_str(), r.sequence_num, r.event_hash.as_str()),
+        ("e1", 3, "h")
+    );
+    assert_eq!((r.stream, r.content_mode), (None, None));
+}
+
+#[test]
+fn builder_debug_hides_user_info_and_query() {
+    let b = Client::builder("https://user:secret@h/base?token=abc#frag").key(KEY);
+    let shown = format!("{b:?}");
+    assert!(
+        !shown.contains("secret") && !shown.contains("abc") && !shown.contains(KEY),
+        "{shown}"
+    );
+    assert!(shown.contains("https://h/base"), "{shown}");
+}
+
 #[tokio::test]
 async fn base_path_is_kept() {
     let server = Server::start(vec![ok()]).await;
@@ -471,6 +590,10 @@ async fn key_is_never_printed() {
     let gone = builder("http://127.0.0.1:1").attempts(1).build().unwrap();
     let err = gone.send(&event()).await.unwrap_err();
     assert!(!format!("{err:?} {}", chain(&err)).contains(KEY));
+    assert!(
+        !format!("{err:?}").contains("/v1/events"),
+        "the cause holds no URL"
+    );
 }
 
 #[test]

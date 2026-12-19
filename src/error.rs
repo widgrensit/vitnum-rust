@@ -6,6 +6,10 @@ use std::sync::Arc;
 pub type Source = Arc<dyn std::error::Error + Send + Sync>;
 
 /// Why a send failed.
+///
+/// The five cases are the whole Vitnum contract, the same in every client, so
+/// this enum is deliberately exhaustive: a match on it needs no wildcard, and
+/// a new case would be a breaking change. [`Reason`] can grow.
 #[derive(Clone, Debug)]
 pub enum Error {
     /// The server refused the key (401).
@@ -27,7 +31,8 @@ pub enum Error {
         code: String,
     },
     /// No receipt. The underlying transport error, if any, is
-    /// [`source`](std::error::Error::source).
+    /// [`source`](std::error::Error::source); it holds neither the request,
+    /// its URL nor the key.
     Unavailable {
         /// Why.
         reason: Reason,

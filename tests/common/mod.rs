@@ -26,6 +26,10 @@ pub enum Reply {
     },
     Drop,
     Truncated,
+    /// These bytes as the whole answer, then close.
+    Raw(Vec<u8>),
+    /// A 201 head, then one body byte every 100 ms.
+    Dribble,
 }
 
 pub fn reply(status: u16, body: &str) -> Reply {
@@ -163,6 +167,20 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
             let head = "HTTP/1.1 201 X\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{";
             let _ = stream.write_all(head.as_bytes()).await;
             let _ = stream.shutdown().await;
+        }
+        Reply::Raw(bytes) => {
+            let _ = stream.write_all(bytes).await;
+            let _ = stream.shutdown().await;
+        }
+        Reply::Dribble => {
+            let head = "HTTP/1.1 201 X\r\ncontent-length: 1000\r\nconnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes()).await;
+            for _ in 0..1000 {
+                if stream.write_all(b" ").await.is_err() || stream.flush().await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         Reply::Http {
             status,
