@@ -1,0 +1,542 @@
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{KEY, Reply, Server, builder, chain, event, ok, reply, shown};
+use serde_json::{Map, Value, json};
+use vitnum::{Client, Content, Error, Reason};
+
+async fn send_to(replies: Vec<Reply>) -> (Result<vitnum::Receipt, Error>, Server) {
+    let server = Server::start(replies).await;
+    let client = builder(&server.url()).build().unwrap();
+    (client.send(&event()).await, server)
+}
+
+#[tokio::test]
+async fn created() {
+    let (result, server) = send_to(vec![ok()]).await;
+    let receipt = result.unwrap();
+    assert_eq!(receipt.event_id, "e1");
+    assert_eq!(receipt.sequence_num, 7);
+    assert_eq!(receipt.event_hash, "abc");
+    assert_eq!(receipt.stream, None);
+    assert_eq!(receipt.content_mode, None);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let r = &requests[0];
+    assert_eq!(r.line(), "POST /v1/events HTTP/1.1");
+    assert_eq!(r.header("authorization").unwrap(), format!("Bearer {KEY}"));
+    assert_eq!(r.header("content-type").unwrap(), "application/json");
+    assert_eq!(r.header("user-agent").unwrap(), "vitnum-rust/0.1.0");
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "event_id": "e1",
+            "ai_system": "claims-triage",
+            "kind": "model.call",
+            "occurred_at": "2026-12-19T14:11:49.123456Z"
+        })
+    );
+}
+
+#[tokio::test]
+async fn stored_retry_gets_the_same_receipt() {
+    let body = r#"{"event_id":"e1","sequence_num":0,"event_hash":"abc","stream":"s","content_mode":"hashed","extra":1}"#;
+    let (first, _) = send_to(vec![reply(201, body)]).await;
+    let (again, _) = send_to(vec![reply(200, body)]).await;
+    let receipt = again.unwrap();
+    assert_eq!(first.unwrap(), receipt);
+    assert_eq!(receipt.sequence_num, 0);
+    assert_eq!(receipt.stream.as_deref(), Some("s"));
+    assert_eq!(receipt.content_mode.as_deref(), Some("hashed"));
+}
+
+#[tokio::test]
+async fn labels_that_are_not_strings_are_dropped() {
+    let body =
+        r#"{"event_id":"e1","sequence_num":1,"event_hash":"h","stream":5,"content_mode":null}"#;
+    let receipt = send_to(vec![reply(201, body)]).await.0.unwrap();
+    assert_eq!(receipt.stream, None);
+    assert_eq!(receipt.content_mode, None);
+}
+
+#[tokio::test]
+async fn malformed_receipts() {
+    for body in [
+        "",
+        "not json",
+        "[]",
+        r#"{"sequence_num":1,"event_hash":"h"}"#,
+        r#"{"event_id":"e1","event_hash":"h"}"#,
+        r#"{"event_id":"e1","sequence_num":1}"#,
+        r#"{"event_id":1,"sequence_num":1,"event_hash":"h"}"#,
+        r#"{"event_id":"e1","sequence_num":-1,"event_hash":"h"}"#,
+        r#"{"event_id":"e1","sequence_num":1.5,"event_hash":"h"}"#,
+        r#"{"event_id":"e1","sequence_num":"1","event_hash":"h"}"#,
+        r#"{"event_id":"e1","sequence_num":1,"event_hash":null}"#,
+    ] {
+        for status in [200, 201] {
+            let (result, server) = send_to(vec![reply(status, body)]).await;
+            assert_eq!(
+                shown(&result),
+                "unavailable: malformed_receipt",
+                "{status} {body}"
+            );
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unauthorized() {
+    let (result, server) = send_to(vec![reply(401, r#"{"error":"unauthorized"}"#)]).await;
+    assert!(matches!(result, Err(Error::Unauthorized)));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn conflict() {
+    let (result, server) = send_to(vec![reply(409, "")]).await;
+    assert!(matches!(result, Err(Error::EventIdConflict)));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_event() {
+    let body = r#"{"error":"invalid_event","field":"occurred_at","code":"not_rfc3339"}"#;
+    let (result, server) = send_to(vec![reply(400, body)]).await;
+    let Err(Error::InvalidEvent { field, code }) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        (field.as_str(), code.as_str()),
+        ("occurred_at", "not_rfc3339")
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn other_bad_requests() {
+    for (body, code) in [
+        (r#"{"error":"bad_json"}"#, "bad_json"),
+        (
+            r#"{"error":"invalid_event","field":1,"code":"c"}"#,
+            "invalid_event",
+        ),
+        (r#"{"error":"invalid_event","field":"f"}"#, "invalid_event"),
+        (r#"{"error":5}"#, "unknown"),
+        ("[]", "unknown"),
+        ("oops", "unknown"),
+    ] {
+        let (result, server) = send_to(vec![reply(400, body)]).await;
+        assert_eq!(shown(&result), format!("refused: 400 {code}"), "{body}");
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn busy_answers_are_retried() {
+    for status in [429, 503] {
+        for retry_after in [Some("1"), Some("0"), None, Some("abc")] {
+            let busy = match retry_after {
+                Some(v) => reply(status, "").header("retry-after", v),
+                None => reply(status, ""),
+            };
+            let start = Instant::now();
+            let (result, server) = send_to(vec![busy, ok()]).await;
+            assert!(result.is_ok(), "{status} {retry_after:?}");
+            assert_eq!(server.requests().len(), 2);
+            let least = if retry_after == Some("0") { 1 } else { 1000 };
+            assert!(start.elapsed() >= Duration::from_millis(least));
+        }
+    }
+}
+
+#[tokio::test]
+async fn long_busy_waits_are_not_retried() {
+    for status in [429, 503] {
+        let busy = reply(status, "").header("retry-after", "3");
+        let (result, server) = send_to(vec![busy, ok()]).await;
+        assert_eq!(shown(&result), format!("unavailable: status_{status}"));
+        assert!(std::error::Error::source(&result.unwrap_err()).is_none());
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn gateway_errors_are_retried() {
+    for status in [502, 504] {
+        let start = Instant::now();
+        let (result, server) = send_to(vec![reply(status, ""), ok()]).await;
+        assert!(result.is_ok());
+        assert_eq!(server.requests().len(), 2);
+        assert!(start.elapsed() >= Duration::from_millis(251));
+    }
+}
+
+#[tokio::test]
+async fn everything_else_is_refused() {
+    for status in [
+        202, 301, 302, 303, 307, 308, 403, 404, 408, 413, 418, 500, 501,
+    ] {
+        for (body, code) in [(r#"{"error":"nope"}"#, "nope"), ("", "unknown")] {
+            let (result, server) = send_to(vec![reply(status, body), ok()]).await;
+            assert_eq!(shown(&result), format!("refused: {status} {code}"));
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    let other = Server::start(vec![ok()]).await;
+    let location = format!("{}/v1/events", other.url());
+    let (result, server) = send_to(vec![reply(307, "").header("location", &location)]).await;
+    assert_eq!(shown(&result), "refused: 307 unknown");
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(other.connections(), 0);
+}
+
+#[tokio::test]
+async fn lost_connections_are_retried() {
+    let (result, server) = send_to(vec![Reply::Drop, ok()]).await;
+    assert!(result.is_ok());
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn bodies_cut_short_are_retried() {
+    let (result, server) = send_to(vec![Reply::Truncated, ok()]).await;
+    assert!(result.is_ok());
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn lost_connections_until_attempts_run_out() {
+    let (result, server) = send_to(vec![Reply::Drop]).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.to_string(), "unavailable: connection");
+    assert!(std::error::Error::source(&err).is_some());
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn timeouts_are_retried() {
+    let server = Server::start(vec![ok().delay(Duration::from_secs(3)), ok()]).await;
+    let client = builder(&server.url())
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    assert!(client.send(&event()).await.is_ok());
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn refused_connections_are_retried() {
+    let addr = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let client = builder(&format!("http://{addr}"))
+        .attempts(2)
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let result = client.send(&event()).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.reason(), Some(Reason::Connection));
+    let detail = chain(&err);
+    assert!(detail.to_lowercase().contains("refused"), "{detail}");
+    assert!(start.elapsed() >= Duration::from_millis(251));
+}
+
+#[tokio::test]
+async fn every_attempt_sends_the_same_bytes() {
+    let busy = reply(503, "").header("retry-after", "0");
+    let server = Server::start(vec![busy.clone(), reply(502, ""), ok()]).await;
+    let client = builder(&server.url()).build().unwrap();
+    let mut e = event();
+    e.content = Content::Payload(Map::from_iter([("n".to_owned(), json!(1.5))]));
+    e.occurred_at = std::time::SystemTime::now().into();
+    assert!(client.send(&e).await.is_ok());
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|r| r.body == requests[0].body));
+}
+
+#[tokio::test]
+async fn attempts_are_honoured() {
+    let busy = reply(503, "").header("retry-after", "0");
+    let server = Server::start(vec![busy]).await;
+    let client = builder(&server.url()).attempts(2).build().unwrap();
+    let result = client.send(&event()).await;
+    assert_eq!(result.unwrap_err().reason(), Some(Reason::Status503));
+    assert_eq!(server.requests().len(), 2);
+
+    let one = builder(&server.url()).attempts(1).build().unwrap();
+    let result = one.send(&event()).await;
+    assert_eq!(result.unwrap_err().reason(), Some(Reason::Status503));
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn deadline_stops_retries() {
+    let busy = reply(503, "").header("retry-after", "1");
+    let server = Server::start(vec![busy]).await;
+    let client = builder(&server.url())
+        .attempts(10)
+        .deadline(Duration::from_millis(1500))
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    assert_eq!(
+        shown(&client.send(&event()).await),
+        "unavailable: status_503"
+    );
+    assert!(start.elapsed() < Duration::from_millis(1500));
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn an_attempt_gets_only_the_time_left() {
+    let server = Server::start(vec![ok().delay(Duration::from_secs(3))]).await;
+    let client = builder(&server.url())
+        .deadline(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let err = client.send(&event()).await.unwrap_err();
+    assert_eq!(err.reason(), Some(Reason::Timeout));
+    assert!(std::error::Error::source(&err).is_some());
+    assert!(start.elapsed() < Duration::from_millis(1000));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn huge_deadline() {
+    let server = Server::start(vec![reply(502, ""), ok()]).await;
+    let client = builder(&server.url())
+        .deadline(Duration::MAX)
+        .timeout(Duration::MAX)
+        .build()
+        .unwrap();
+    assert!(client.send(&event()).await.is_ok());
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn base_path_is_kept() {
+    let server = Server::start(vec![ok()]).await;
+    let client = builder(&format!("{}/base//", server.url()))
+        .build()
+        .unwrap();
+    assert!(client.send(&event()).await.is_ok());
+    assert_eq!(server.requests()[0].line(), "POST /base/v1/events HTTP/1.1");
+}
+
+#[tokio::test]
+async fn optional_fields_are_sent() {
+    let server = Server::start(vec![ok()]).await;
+    let client = builder(&server.url()).build().unwrap();
+    let mut e = event();
+    e.occurred_at = String::from("2026-12-19T14:11:49Z").into();
+    e.trace_id = Some("t1".into());
+    e.parent_event_id = Some("p1".into());
+    e.content = Content::Hash("ab".repeat(32));
+    client.send(&e).await.unwrap();
+    let body: Value = serde_json::from_slice(&server.requests()[0].body).unwrap();
+    assert_eq!(body["occurred_at"], "2026-12-19T14:11:49Z");
+    assert_eq!(body["trace_id"], "t1");
+    assert_eq!(body["parent_event_id"], "p1");
+    assert_eq!(body["payload_hash"], "ab".repeat(32));
+    assert!(body.get("payload").is_none());
+}
+
+#[tokio::test]
+async fn payload_is_sent_as_it_is() {
+    let server = Server::start(vec![ok()]).await;
+    let client = builder(&server.url()).build().unwrap();
+    let mut e = event();
+    e.content = Content::Payload(Map::from_iter([("model".to_owned(), json!("m"))]));
+    client.send(&e).await.unwrap();
+    let body: Value = serde_json::from_slice(&server.requests()[0].body).unwrap();
+    assert_eq!(body["payload"], json!({"model": "m"}));
+    assert!(body.get("payload_hash").is_none());
+}
+
+#[tokio::test]
+async fn shared_between_tasks() {
+    fn shareable<T: Clone + Send + Sync + 'static>() {}
+    shareable::<Client>();
+
+    let server = Server::start(vec![ok()]).await;
+    let client = builder(&server.url()).build().unwrap();
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let c = client.clone();
+            tokio::spawn(async move { c.send(&event()).await })
+        })
+        .collect();
+    for t in tasks {
+        assert!(t.await.unwrap().is_ok());
+    }
+    assert_eq!(server.requests().len(), 8);
+}
+
+#[test]
+fn url_rules() {
+    for url in [
+        "https://vitnum.example.eu",
+        "https://vitnum.example.eu/base/",
+        "http://localhost:4000",
+        "http://127.0.0.1:4000",
+        "http://[::1]:4000",
+    ] {
+        assert!(builder(url).build().is_ok(), "{url}");
+    }
+    for url in [
+        "http://vitnum.example.eu",
+        "http://192.168.1.1",
+        "https://user@vitnum.example.eu",
+        "https://user:pw@vitnum.example.eu",
+        "https://vitnum.example.eu/?a=1",
+        "https://vitnum.example.eu/#top",
+        "ws://localhost",
+        "vitnum.example.eu",
+        "",
+    ] {
+        assert_eq!(builder(url).build().unwrap_err().what(), "url", "{url}");
+    }
+}
+
+#[test]
+fn literal_key_rules() {
+    for key in [
+        "",
+        "vtn",
+        "abc_123",
+        "vtn_a b",
+        "vtn_\u{e9}",
+        "vtn_a\nb",
+        "VTN_abc",
+    ] {
+        let err = Client::builder("https://h").key(key).build().unwrap_err();
+        assert_eq!(err.what(), "key", "{key:?}");
+    }
+    assert!(Client::builder("https://h").key("vtn_!~").build().is_ok());
+}
+
+#[test]
+fn options_must_be_positive() {
+    let err = |b: vitnum::Builder| b.build().unwrap_err().what();
+    assert_eq!(err(builder("https://h").timeout(Duration::ZERO)), "timeout");
+    assert_eq!(err(builder("https://h").attempts(0)), "attempts");
+    assert_eq!(
+        err(builder("https://h").deadline(Duration::ZERO)),
+        "deadline"
+    );
+    assert!(
+        builder("https://h")
+            .timeout(Duration::from_micros(1))
+            .attempts(1)
+            .deadline(Duration::from_micros(1))
+            .build()
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn key_is_never_printed() {
+    let b = builder("https://h");
+    assert!(!format!("{b:?}").contains(KEY));
+    let client = b.build().unwrap();
+    assert!(!format!("{client:?}").contains(KEY));
+    assert!(format!("{client:?}").contains("<redacted>"));
+
+    let server = Server::start(vec![
+        reply(401, ""),
+        reply(409, ""),
+        reply(400, r#"{"error":"invalid_event","field":"f","code":"c"}"#),
+        reply(404, ""),
+        reply(200, "{}"),
+    ])
+    .await;
+    let client = builder(&server.url()).build().unwrap();
+    for _ in 0..5 {
+        let err = client.send(&event()).await.unwrap_err();
+        assert!(!format!("{err:?} {err}").contains(KEY));
+    }
+    let gone = builder("http://127.0.0.1:1").attempts(1).build().unwrap();
+    let err = gone.send(&event()).await.unwrap_err();
+    assert!(!format!("{err:?} {}", chain(&err)).contains(KEY));
+}
+
+#[test]
+fn errors_display() {
+    let shown: Vec<String> = [
+        Error::Unauthorized,
+        Error::EventIdConflict,
+        Error::InvalidEvent {
+            field: "f".into(),
+            code: "c".into(),
+        },
+        Error::Refused {
+            status: 404,
+            code: "unknown".into(),
+        },
+        Error::Unavailable {
+            reason: Reason::Timeout,
+            source: None,
+        },
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    assert_eq!(
+        shown,
+        [
+            "unauthorized",
+            "event id conflict",
+            "invalid event: f: c",
+            "refused: 404 unknown",
+            "unavailable: timeout"
+        ]
+    );
+    let names: Vec<&str> = [
+        Reason::Status429,
+        Reason::Status502,
+        Reason::Status503,
+        Reason::Status504,
+        Reason::Timeout,
+        Reason::Connection,
+        Reason::Tls,
+        Reason::Config,
+        Reason::MalformedReceipt,
+        Reason::KeyUnavailable,
+    ]
+    .iter()
+    .map(|r| r.as_str())
+    .collect();
+    assert_eq!(
+        names,
+        [
+            "status_429",
+            "status_502",
+            "status_503",
+            "status_504",
+            "timeout",
+            "connection",
+            "tls",
+            "config",
+            "malformed_receipt",
+            "key_unavailable"
+        ]
+    );
+    assert_eq!(Reason::Tls.to_string(), "tls");
+    assert_eq!(Error::Unauthorized.reason(), None);
+    let arg = builder("ftp://h").build().unwrap_err();
+    assert_eq!(arg.to_string(), "invalid argument: url");
+    let _: &dyn std::error::Error = &arg;
+}
