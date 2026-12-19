@@ -9,7 +9,7 @@ Pre-release. The API follows the Vitnum server and may change before 1.0.
 
 ```toml
 [dependencies]
-vitnum = "0.1"
+vitnum = "0.2"
 ```
 
 Needs Rust 1.88 or later and a Tokio runtime.
@@ -49,10 +49,19 @@ Busy answers, timeouts and lost connections are retried with the same body, so
 an event is never recorded twice, until the deadline (10 s by default) runs
 out; redirects are not followed. When no receipt comes back the error is
 `Error::Unavailable`, with a reason such as `status_503`, `timeout`,
-`connection` or `tls` and the underlying error as its `source()`. The URL must be `https` except on loopback,
-the system's CA store is trusted unless `add_root_pem` names a private CA, and
-proxies come from the `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`
-environment variables and, on macOS and Windows, the system settings.
+`connection` or `tls` and the underlying error as its `source()`.
+
+The URL must be `https` except on loopback, and the system's CA store is
+trusted unless `add_root_pem` names a private CA. An `https` URL uses the
+proxy named by `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (upper or lower case)
+or, on macOS and Windows, the system settings; only `http` and `https`
+proxies are supported. A loopback `http` URL never uses a proxy, so the key is
+never sent in clear text to one.
+
+Response bodies are read up to 64 KiB. The default `float_roundtrip` feature
+makes serde_json parse JSON text to the nearest double, as other languages
+do; without it `commitment_of` over parsed JSON can differ from the other
+Vitnum clients.
 
 ## Personal data
 
