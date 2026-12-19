@@ -109,3 +109,36 @@ fn utf16_key_order() {
         "{\"\u{1f600}\":2,\"\u{ff61}\":1}"
     );
 }
+
+fn arrays(n: usize, inner: Value) -> Value {
+    (0..n).fold(inner, |v, _| Value::Array(vec![v]))
+}
+
+fn objects(n: usize, inner: Value) -> Value {
+    (0..n).fold(inner, |v, _| {
+        Value::Object(Map::from_iter([("a".to_owned(), v)]))
+    })
+}
+
+// Built in code: serde_json's parser stops at 128 levels.
+#[test]
+fn jcs_depth() {
+    let max = vectors()["jcs_depth"]["max_containers"].as_u64().unwrap() as usize;
+    assert_eq!(max, 1000);
+
+    let want = format!("{}1{}", "[".repeat(max), "]".repeat(max));
+    assert_eq!(canonical(&arrays(max, json!(1))).unwrap(), want.as_bytes());
+
+    let want = format!("{}1{}", r#"{"a":"#.repeat(max), "}".repeat(max));
+    assert_eq!(canonical(&objects(max, json!(1))).unwrap(), want.as_bytes());
+
+    let want = format!("{}[]{}", "[".repeat(max - 1), "]".repeat(max - 1));
+    assert_eq!(
+        canonical(&arrays(max - 1, json!([]))).unwrap(),
+        want.as_bytes()
+    );
+
+    for refused in [arrays(max + 1, json!(1)), objects(max + 1, json!(1))] {
+        assert_eq!(canonical(&refused).unwrap_err().what(), "depth");
+    }
+}
