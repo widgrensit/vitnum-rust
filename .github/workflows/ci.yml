@@ -3,7 +3,6 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
   push:
     branches: [main]
     paths-ignore: ['**.md', 'docs/**', 'LICENSE']
@@ -24,6 +23,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # dtolnay/rust-toolchain master; installs Rust stable.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
@@ -35,16 +36,32 @@ jobs:
       - run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      # TLS failures are recognised by rustls's error type, which only works
+      # while vitnum and reqwest link the same rustls.
+      - name: One rustls in the tree
+        run: |
+          dups=$(cargo tree --locked -d -i rustls --target all 2>/dev/null)
+          if [ -n "$dups" ]; then
+            echo "$dups"
+            exit 1
+          fi
 
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    name: test (${{ matrix.os }}, ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        rust: [stable, '1.88']
+        include:
+          - { os: ubuntu-24.04, rust: stable }
+          - { os: ubuntu-24.04, rust: '1.88' }
+          - { os: macos-latest, rust: stable }
+          - { os: windows-latest, rust: stable }
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # dtolnay/rust-toolchain master; installs Rust stable or 1.88.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
@@ -52,9 +69,43 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test --locked
 
+  # serde_json features a dependent crate may turn on, and the crate without
+  # its default float_roundtrip feature.
+  features:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # dtolnay/rust-toolchain master; installs Rust stable.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo test --locked --features serde_json/arbitrary_precision,serde_json/preserve_order
+      - run: cargo test --locked --no-default-features
+
   deny:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+
+  ci-ok:
+    if: always()
+    needs: [lint, test, features, deny]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || exit 1
+          done

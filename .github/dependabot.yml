@@ -8,3 +8,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # release.yml is shared, byte for byte, by every Vitnum SDK repo.
+    exclude-paths:
+      - .github/workflows/release.yml
