@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # dtolnay/rust-toolchain master; installs Rust stable.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
@@ -44,7 +44,7 @@ jobs:
       matrix:
         rust: [stable, '1.88']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # dtolnay/rust-toolchain master; installs Rust stable or 1.88.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
@@ -56,5 +56,5 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2.1.5
