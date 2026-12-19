@@ -12,7 +12,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-use vitnum::{Builder, Client, Event};
+use vitnum::{Builder, Client, Error, Event, Receipt};
 
 pub const KEY: &str = "vtn_test-key_0123456789";
 
@@ -266,4 +266,24 @@ pub fn pki(names: &[&str]) -> Pki {
         ca_pem: ca.pem(),
         acceptor: TlsAcceptor::from(Arc::new(config)),
     }
+}
+
+/// The error as displayed, or `ok`.
+pub fn shown(result: &Result<Receipt, Error>) -> String {
+    match result {
+        Ok(_) => "ok".to_owned(),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The error and all its sources, as displayed.
+pub fn chain(err: &Error) -> String {
+    let mut out = err.to_string();
+    let mut next = std::error::Error::source(err);
+    while let Some(e) = next {
+        out.push_str(" / ");
+        out.push_str(&e.to_string());
+        next = e.source();
+    }
+    out
 }

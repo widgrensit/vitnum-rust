@@ -1,13 +1,12 @@
 mod common;
 
-use common::{Server, builder, event, ok, pki};
-use vitnum::Error;
+use common::{Server, builder, chain, event, ok, pki};
+use vitnum::{Error, Reason};
 
 fn tls_failure(result: Result<vitnum::Receipt, Error>) -> String {
-    match result {
-        Err(Error::Unavailable { reason }) if reason.starts_with("tls: ") => reason,
-        other => panic!("not a TLS failure: {other:?}"),
-    }
+    let err = result.unwrap_err();
+    assert_eq!(err.reason(), Some(Reason::Tls), "{err:?}");
+    chain(&err)
 }
 
 #[tokio::test]

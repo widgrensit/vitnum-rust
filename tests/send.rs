@@ -2,22 +2,9 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{KEY, Reply, Server, builder, event, ok, reply};
+use common::{KEY, Reply, Server, builder, chain, event, ok, reply, shown};
 use serde_json::{Map, Value, json};
-use vitnum::{Client, Error};
-
-fn unavailable(reason: &str) -> Error {
-    Error::Unavailable {
-        reason: reason.to_owned(),
-    }
-}
-
-fn refused(status: u16, code: &str) -> Error {
-    Error::Refused {
-        status,
-        code: code.to_owned(),
-    }
-}
+use vitnum::{Client, Content, Error, Reason};
 
 async fn send_to(replies: Vec<Reply>) -> (Result<vitnum::Receipt, Error>, Server) {
     let server = Server::start(replies).await;
@@ -93,8 +80,8 @@ async fn malformed_receipts() {
         for status in [200, 201] {
             let (result, server) = send_to(vec![reply(status, body)]).await;
             assert_eq!(
-                result,
-                Err(unavailable("malformed_receipt")),
+                shown(&result),
+                "unavailable: malformed_receipt",
                 "{status} {body}"
             );
             assert_eq!(server.requests().len(), 1);
@@ -105,14 +92,14 @@ async fn malformed_receipts() {
 #[tokio::test]
 async fn unauthorized() {
     let (result, server) = send_to(vec![reply(401, r#"{"error":"unauthorized"}"#)]).await;
-    assert_eq!(result, Err(Error::Unauthorized));
+    assert!(matches!(result, Err(Error::Unauthorized)));
     assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]
 async fn conflict() {
     let (result, server) = send_to(vec![reply(409, "")]).await;
-    assert_eq!(result, Err(Error::EventIdConflict));
+    assert!(matches!(result, Err(Error::EventIdConflict)));
     assert_eq!(server.requests().len(), 1);
 }
 
@@ -120,12 +107,12 @@ async fn conflict() {
 async fn invalid_event() {
     let body = r#"{"error":"invalid_event","field":"occurred_at","code":"not_rfc3339"}"#;
     let (result, server) = send_to(vec![reply(400, body)]).await;
+    let Err(Error::InvalidEvent { field, code }) = result else {
+        panic!("{result:?}")
+    };
     assert_eq!(
-        result,
-        Err(Error::InvalidEvent {
-            field: "occurred_at".into(),
-            code: "not_rfc3339".into()
-        })
+        (field.as_str(), code.as_str()),
+        ("occurred_at", "not_rfc3339")
     );
     assert_eq!(server.requests().len(), 1);
 }
@@ -144,7 +131,7 @@ async fn other_bad_requests() {
         ("oops", "unknown"),
     ] {
         let (result, server) = send_to(vec![reply(400, body)]).await;
-        assert_eq!(result, Err(refused(400, code)), "{body}");
+        assert_eq!(shown(&result), format!("refused: 400 {code}"), "{body}");
         assert_eq!(server.requests().len(), 1);
     }
 }
@@ -172,7 +159,8 @@ async fn long_busy_waits_are_not_retried() {
     for status in [429, 503] {
         let busy = reply(status, "").header("retry-after", "3");
         let (result, server) = send_to(vec![busy, ok()]).await;
-        assert_eq!(result, Err(unavailable(&format!("status {status}"))));
+        assert_eq!(shown(&result), format!("unavailable: status_{status}"));
+        assert!(std::error::Error::source(&result.unwrap_err()).is_none());
         assert_eq!(server.requests().len(), 1);
     }
 }
@@ -195,7 +183,7 @@ async fn everything_else_is_refused() {
     ] {
         for (body, code) in [(r#"{"error":"nope"}"#, "nope"), ("", "unknown")] {
             let (result, server) = send_to(vec![reply(status, body), ok()]).await;
-            assert_eq!(result, Err(refused(status, code)), "{status}");
+            assert_eq!(shown(&result), format!("refused: {status} {code}"));
             assert_eq!(server.requests().len(), 1);
         }
     }
@@ -206,7 +194,7 @@ async fn redirects_are_not_followed() {
     let other = Server::start(vec![ok()]).await;
     let location = format!("{}/v1/events", other.url());
     let (result, server) = send_to(vec![reply(307, "").header("location", &location)]).await;
-    assert_eq!(result, Err(refused(307, "unknown")));
+    assert_eq!(shown(&result), "refused: 307 unknown");
     assert_eq!(server.requests().len(), 1);
     assert_eq!(other.connections(), 0);
 }
@@ -228,10 +216,9 @@ async fn bodies_cut_short_are_retried() {
 #[tokio::test]
 async fn lost_connections_until_attempts_run_out() {
     let (result, server) = send_to(vec![Reply::Drop]).await;
-    let Err(Error::Unavailable { reason }) = result else {
-        panic!("{result:?}")
-    };
-    assert!(reason.starts_with("transport: "), "{reason}");
+    let err = result.unwrap_err();
+    assert_eq!(err.to_string(), "unavailable: connection");
+    assert!(std::error::Error::source(&err).is_some());
     assert_eq!(server.requests().len(), 3);
 }
 
@@ -258,10 +245,10 @@ async fn refused_connections_are_retried() {
         .unwrap();
     let start = Instant::now();
     let result = client.send(&event()).await;
-    let Err(Error::Unavailable { reason }) = result else {
-        panic!("{result:?}")
-    };
-    assert!(reason.starts_with("connect: "), "{reason}");
+    let err = result.unwrap_err();
+    assert_eq!(err.reason(), Some(Reason::Connection));
+    let detail = chain(&err);
+    assert!(detail.to_lowercase().contains("refused"), "{detail}");
     assert!(start.elapsed() >= Duration::from_millis(251));
 }
 
@@ -271,7 +258,7 @@ async fn every_attempt_sends_the_same_bytes() {
     let server = Server::start(vec![busy.clone(), reply(502, ""), ok()]).await;
     let client = builder(&server.url()).build().unwrap();
     let mut e = event();
-    e.payload = Some(Map::from_iter([("n".to_owned(), json!(1.5))]));
+    e.content = Content::Payload(Map::from_iter([("n".to_owned(), json!(1.5))]));
     e.occurred_at = std::time::SystemTime::now().into();
     assert!(client.send(&e).await.is_ok());
     let requests = server.requests();
@@ -284,11 +271,13 @@ async fn attempts_are_honoured() {
     let busy = reply(503, "").header("retry-after", "0");
     let server = Server::start(vec![busy]).await;
     let client = builder(&server.url()).attempts(2).build().unwrap();
-    assert_eq!(client.send(&event()).await, Err(unavailable("status 503")));
+    let result = client.send(&event()).await;
+    assert_eq!(result.unwrap_err().reason(), Some(Reason::Status503));
     assert_eq!(server.requests().len(), 2);
 
     let one = builder(&server.url()).attempts(1).build().unwrap();
-    assert_eq!(one.send(&event()).await, Err(unavailable("status 503")));
+    let result = one.send(&event()).await;
+    assert_eq!(result.unwrap_err().reason(), Some(Reason::Status503));
     assert_eq!(server.requests().len(), 3);
 }
 
@@ -302,7 +291,10 @@ async fn deadline_stops_retries() {
         .build()
         .unwrap();
     let start = Instant::now();
-    assert_eq!(client.send(&event()).await, Err(unavailable("status 503")));
+    assert_eq!(
+        shown(&client.send(&event()).await),
+        "unavailable: status_503"
+    );
     assert!(start.elapsed() < Duration::from_millis(1500));
     assert_eq!(server.requests().len(), 2);
 }
@@ -315,9 +307,23 @@ async fn an_attempt_gets_only_the_time_left() {
         .build()
         .unwrap();
     let start = Instant::now();
-    assert_eq!(client.send(&event()).await, Err(unavailable("timeout")));
+    let err = client.send(&event()).await.unwrap_err();
+    assert_eq!(err.reason(), Some(Reason::Timeout));
+    assert!(std::error::Error::source(&err).is_some());
     assert!(start.elapsed() < Duration::from_millis(1000));
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn huge_deadline() {
+    let server = Server::start(vec![reply(502, ""), ok()]).await;
+    let client = builder(&server.url())
+        .deadline(Duration::MAX)
+        .timeout(Duration::MAX)
+        .build()
+        .unwrap();
+    assert!(client.send(&event()).await.is_ok());
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[tokio::test]
@@ -338,7 +344,7 @@ async fn optional_fields_are_sent() {
     e.occurred_at = String::from("2026-12-19T14:11:49Z").into();
     e.trace_id = Some("t1".into());
     e.parent_event_id = Some("p1".into());
-    e.payload_hash = Some("ab".repeat(32));
+    e.content = Content::Hash("ab".repeat(32));
     client.send(&e).await.unwrap();
     let body: Value = serde_json::from_slice(&server.requests()[0].body).unwrap();
     assert_eq!(body["occurred_at"], "2026-12-19T14:11:49Z");
@@ -349,13 +355,15 @@ async fn optional_fields_are_sent() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "at most one of payload and payload_hash")]
-async fn payload_and_hash_together_panic() {
-    let client = builder("https://vitnum.invalid").build().unwrap();
+async fn payload_is_sent_as_it_is() {
+    let server = Server::start(vec![ok()]).await;
+    let client = builder(&server.url()).build().unwrap();
     let mut e = event();
-    e.payload = Some(Map::new());
-    e.payload_hash = Some("ab".repeat(32));
-    let _ = client.send(&e).await;
+    e.content = Content::Payload(Map::from_iter([("model".to_owned(), json!("m"))]));
+    client.send(&e).await.unwrap();
+    let body: Value = serde_json::from_slice(&server.requests()[0].body).unwrap();
+    assert_eq!(body["payload"], json!({"model": "m"}));
+    assert!(body.get("payload_hash").is_none());
 }
 
 #[tokio::test]
@@ -462,7 +470,7 @@ async fn key_is_never_printed() {
     }
     let gone = builder("http://127.0.0.1:1").attempts(1).build().unwrap();
     let err = gone.send(&event()).await.unwrap_err();
-    assert!(!format!("{err:?} {err}").contains(KEY));
+    assert!(!format!("{err:?} {}", chain(&err)).contains(KEY));
 }
 
 #[test]
@@ -474,8 +482,14 @@ fn errors_display() {
             field: "f".into(),
             code: "c".into(),
         },
-        refused(404, "unknown"),
-        unavailable("timeout"),
+        Error::Refused {
+            status: 404,
+            code: "unknown".into(),
+        },
+        Error::Unavailable {
+            reason: Reason::Timeout,
+            source: None,
+        },
     ]
     .iter()
     .map(ToString::to_string)
@@ -490,6 +504,38 @@ fn errors_display() {
             "unavailable: timeout"
         ]
     );
+    let names: Vec<&str> = [
+        Reason::Status429,
+        Reason::Status502,
+        Reason::Status503,
+        Reason::Status504,
+        Reason::Timeout,
+        Reason::Connection,
+        Reason::Tls,
+        Reason::Config,
+        Reason::MalformedReceipt,
+        Reason::KeyUnavailable,
+    ]
+    .iter()
+    .map(|r| r.as_str())
+    .collect();
+    assert_eq!(
+        names,
+        [
+            "status_429",
+            "status_502",
+            "status_503",
+            "status_504",
+            "timeout",
+            "connection",
+            "tls",
+            "config",
+            "malformed_receipt",
+            "key_unavailable"
+        ]
+    );
+    assert_eq!(Reason::Tls.to_string(), "tls");
+    assert_eq!(Error::Unauthorized.reason(), None);
     let arg = builder("ftp://h").build().unwrap_err();
     assert_eq!(arg.to_string(), "invalid argument: url");
     let _: &dyn std::error::Error = &arg;

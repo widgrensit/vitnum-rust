@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Server, event, ok};
-use vitnum::{Client, Error};
+use vitnum::{Client, Error, Reason};
 
 // Changing the environment while another thread reads it is undefined
 // behaviour, so every environment case runs in this one test, in its own
@@ -53,11 +53,15 @@ async fn env_key() {
     assert_eq!(auth, ["Bearer vtn_first", "Bearer vtn_second"]);
 
     set("vtn_bad key");
-    let unavailable = Err(Error::Unavailable {
-        reason: "key_unavailable".into(),
-    });
-    assert_eq!(client.send(&event()).await, unavailable);
+    let reason = |r: Result<vitnum::Receipt, Error>| r.unwrap_err().reason();
+    assert_eq!(
+        reason(client.send(&event()).await),
+        Some(Reason::KeyUnavailable)
+    );
     unset();
-    assert_eq!(client.send(&event()).await, unavailable);
+    assert_eq!(
+        reason(client.send(&event()).await),
+        Some(Reason::KeyUnavailable)
+    );
     assert_eq!(server.requests().len(), 2);
 }

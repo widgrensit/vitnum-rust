@@ -5,9 +5,8 @@ use serde_json::{Map, Value};
 
 /// One AI event.
 ///
-/// At most one of `payload` and `payload_hash` may be set. With neither, only
-/// the fact that the event happened is recorded. Optional fields left `None`
-/// are not sent.
+/// With [`Content::None`] only the fact that the event happened is recorded.
+/// Optional fields left `None` are not sent.
 ///
 /// Never put personal data in `event_id`, `kind`, `trace_id` or
 /// `parent_event_id`: they are hashed into the chain in the clear.
@@ -25,10 +24,8 @@ pub struct Event {
     pub trace_id: Option<String>,
     /// The event this one follows from.
     pub parent_event_id: Option<String>,
-    /// The content, sent as it is.
-    pub payload: Option<Map<String, Value>>,
-    /// The content as 64 lowercase hex digits, e.g. from [`commitment`](crate::commitment).
-    pub payload_hash: Option<String>,
+    /// What is sent about the content, if anything.
+    pub content: Content,
 }
 
 impl Event {
@@ -46,16 +43,16 @@ impl Event {
             occurred_at: occurred_at.into(),
             trace_id: None,
             parent_event_id: None,
-            payload: None,
-            payload_hash: None,
+            content: Content::None,
         }
     }
 
-    pub(crate) fn body(&self) -> Vec<u8> {
-        assert!(
-            self.payload.is_none() || self.payload_hash.is_none(),
-            "an event holds at most one of payload and payload_hash"
-        );
+    pub(crate) fn body(&self) -> serde_json::Result<Vec<u8>> {
+        let (payload, payload_hash) = match &self.content {
+            Content::None => (None, None),
+            Content::Payload(map) => (Some(map), None),
+            Content::Hash(hash) => (None, Some(hash.as_str())),
+        };
         let body = Body {
             event_id: &self.event_id,
             ai_system: &self.ai_system,
@@ -66,11 +63,24 @@ impl Event {
             },
             trace_id: self.trace_id.as_deref(),
             parent_event_id: self.parent_event_id.as_deref(),
-            payload: self.payload.as_ref(),
-            payload_hash: self.payload_hash.as_deref(),
+            payload,
+            payload_hash,
         };
-        serde_json::to_vec(&body).expect("an event always serialises")
+        serde_json::to_vec(&body)
     }
+}
+
+/// An event's content: nothing, the content itself, or a hash of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Content {
+    /// Only the fact that the event happened is recorded.
+    #[default]
+    None,
+    /// The content, sent as `payload` as it is.
+    Payload(Map<String, Value>),
+    /// The content as 64 lowercase hex digits, sent as `payload_hash`, e.g.
+    /// from [`commitment_of`](crate::commitment_of).
+    Hash(String),
 }
 
 /// When an event happened: a time, written as UTC with six fractional digits,
@@ -186,7 +196,7 @@ mod tests {
     #[test]
     fn body_leaves_out_absent_fields() {
         let e = Event::new("id", "sys", "model.call", "2026-12-19T14:11:49Z");
-        let body: Value = serde_json::from_slice(&e.body()).unwrap();
+        let body: Value = serde_json::from_slice(&e.body().unwrap()).unwrap();
         assert_eq!(
             body,
             serde_json::json!({
@@ -203,8 +213,8 @@ mod tests {
         let mut e = Event::new("id", "sys", "k", UNIX_EPOCH + Duration::from_micros(1));
         e.trace_id = Some("t".into());
         e.parent_event_id = Some("p".into());
-        e.payload = Some(Map::from_iter([("a".to_owned(), Value::from(1))]));
-        let body: Value = serde_json::from_slice(&e.body()).unwrap();
+        e.content = Content::Payload(Map::from_iter([("a".to_owned(), Value::from(1))]));
+        let body: Value = serde_json::from_slice(&e.body().unwrap()).unwrap();
         assert_eq!(body["occurred_at"], "1970-01-01T00:00:00.000001Z");
         assert_eq!(body["trace_id"], "t");
         assert_eq!(body["parent_event_id"], "p");
@@ -213,11 +223,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "at most one of payload and payload_hash")]
-    fn both_contents_panic() {
+    fn body_with_hash() {
         let mut e = Event::new("id", "sys", "k", "x");
-        e.payload = Some(Map::new());
-        e.payload_hash = Some("0".repeat(64));
-        e.body();
+        e.content = Content::Hash("ab".repeat(32));
+        let body: Value = serde_json::from_slice(&e.body().unwrap()).unwrap();
+        assert_eq!(body["payload_hash"], "ab".repeat(32));
+        assert!(body.get("payload").is_none());
+        assert_eq!(Content::default(), Content::None);
     }
 }

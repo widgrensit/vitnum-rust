@@ -1,5 +1,6 @@
 use std::error::Error as _;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
@@ -8,6 +9,7 @@ use reqwest::{Certificate, Url};
 use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep};
 
+use crate::error::{Reason, Source};
 use crate::{ArgError, Error, Event};
 
 const USER_AGENT: &str = concat!("vitnum-rust/", env!("CARGO_PKG_VERSION"));
@@ -198,7 +200,7 @@ pub struct Receipt {
 
 enum Step {
     Done(Result<Receipt, Error>),
-    Retry(String, Duration),
+    Retry(Reason, Option<Source>, Duration),
 }
 
 impl Client {
@@ -225,32 +227,28 @@ impl Client {
     /// See [`Error`]. An environment key that is missing or invalid at send
     /// time gives `Unavailable` with reason `key_unavailable`, and nothing is
     /// sent.
-    ///
-    /// # Panics
-    ///
-    /// If the event has both `payload` and `payload_hash`, before anything is
-    /// sent.
     pub async fn send(&self, event: &Event) -> Result<Receipt, Error> {
-        let body = event.body();
+        let body = event
+            .body()
+            .map_err(|e| unavailable(Reason::Config, Some(Arc::new(e))))?;
         let auth = self
             .bearer()
-            .ok_or_else(|| unavailable("key_unavailable"))?;
-        let start = Instant::now();
-        let until = start
-            .checked_add(self.deadline)
-            .unwrap_or(start + Duration::from_secs(u64::from(u32::MAX)));
+            .ok_or_else(|| unavailable(Reason::KeyUnavailable, None))?;
+        let until = Instant::now().checked_add(self.deadline);
         let mut n = 1;
         loop {
-            let left = until.saturating_duration_since(Instant::now());
+            let left = until.map_or(self.timeout, |u| {
+                u.saturating_duration_since(Instant::now())
+            });
             let timeout = self.timeout.min(left).max(Duration::from_millis(1));
             match self.attempt(&auth, body.clone(), timeout).await {
                 Step::Done(result) => return result,
-                Step::Retry(reason, wait) => {
-                    if n < self.attempts && Instant::now() + wait < until {
+                Step::Retry(reason, source, wait) => {
+                    if n < self.attempts && until.is_none_or(|u| Instant::now() + wait < u) {
                         sleep(wait).await;
                         n += 1;
                     } else {
-                        return Err(Error::Unavailable { reason });
+                        return Err(unavailable(reason, source));
                     }
                 }
             }
@@ -279,20 +277,22 @@ impl Client {
             .await;
         let response = match sent {
             Ok(r) => r,
-            Err(e) => return transport(&e),
+            Err(e) => return transport(e),
         };
         let status = response.status().as_u16();
         let wait = retry_after(response.headers().get(RETRY_AFTER));
         match response.bytes().await {
             Ok(bytes) => answer(status, wait, &bytes),
-            Err(e) => transport(&e),
+            Err(e) => transport(e),
         }
     }
 }
 
 fn answer(status: u16, wait: Duration, body: &[u8]) -> Step {
     let result = match status {
-        200 | 201 => receipt(&decoded(body)).ok_or_else(|| unavailable("malformed_receipt")),
+        200 | 201 => {
+            receipt(&decoded(body)).ok_or_else(|| unavailable(Reason::MalformedReceipt, None))
+        }
         401 => Err(Error::Unauthorized),
         409 => Err(Error::EventIdConflict),
         400 => {
@@ -309,28 +309,34 @@ fn answer(status: u16, wait: Duration, body: &[u8]) -> Step {
                 _ => Err(refused(400, &map)),
             }
         }
-        429 | 503 if wait <= MAX_WAIT => {
-            return Step::Retry(format!("status {status}"), wait + jitter());
-        }
-        429 | 503 => Err(unavailable(format!("status {status}"))),
-        502 | 504 => return Step::Retry(format!("status {status}"), BACKOFF + jitter()),
+        429 if wait <= MAX_WAIT => return Step::Retry(Reason::Status429, None, wait + jitter()),
+        503 if wait <= MAX_WAIT => return Step::Retry(Reason::Status503, None, wait + jitter()),
+        429 => Err(unavailable(Reason::Status429, None)),
+        503 => Err(unavailable(Reason::Status503, None)),
+        502 => return Step::Retry(Reason::Status502, None, BACKOFF + jitter()),
+        504 => return Step::Retry(Reason::Status504, None, BACKOFF + jitter()),
         _ => Err(refused(status, &decoded(body))),
     };
     Step::Done(result)
 }
 
-fn transport(e: &reqwest::Error) -> Step {
-    let detail = innermost(e);
-    if tls(e) {
-        Step::Done(Err(unavailable(format!("tls: {detail}"))))
+fn transport(e: reqwest::Error) -> Step {
+    let lasting = if tls(&e) {
+        Some(Reason::Tls)
     } else if e.is_builder() {
-        Step::Done(Err(unavailable(format!("request: {detail}"))))
-    } else if e.is_timeout() {
-        Step::Retry("timeout".to_owned(), BACKOFF + jitter())
-    } else if e.is_connect() {
-        Step::Retry(format!("connect: {detail}"), BACKOFF + jitter())
+        Some(Reason::Config)
     } else {
-        Step::Retry(format!("transport: {detail}"), BACKOFF + jitter())
+        None
+    };
+    let retry = if e.is_timeout() {
+        Reason::Timeout
+    } else {
+        Reason::Connection
+    };
+    let source: Source = Arc::new(e);
+    match lasting {
+        Some(reason) => Step::Done(Err(unavailable(reason, Some(source)))),
+        None => Step::Retry(retry, Some(source), BACKOFF + jitter()),
     }
 }
 
@@ -348,14 +354,6 @@ fn rustls_in(err: &(dyn std::error::Error + 'static)) -> bool {
             .and_then(std::io::Error::get_ref)
             .is_some_and(|inner| rustls_in(inner))
         || err.source().is_some_and(rustls_in)
-}
-
-fn innermost(e: &reqwest::Error) -> String {
-    let mut last: &dyn std::error::Error = e;
-    while let Some(next) = last.source() {
-        last = next;
-    }
-    last.to_string()
 }
 
 fn receipt(map: &Map<String, Value>) -> Option<Receipt> {
@@ -384,10 +382,8 @@ fn refused(status: u16, map: &Map<String, Value>) -> Error {
     Error::Refused { status, code }
 }
 
-fn unavailable(reason: impl Into<String>) -> Error {
-    Error::Unavailable {
-        reason: reason.into(),
-    }
+fn unavailable(reason: Reason, source: Option<Source>) -> Error {
+    Error::Unavailable { reason, source }
 }
 
 // A leading non-negative integer is seconds; anything else is one second.

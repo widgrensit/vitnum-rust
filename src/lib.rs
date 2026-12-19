@@ -3,14 +3,14 @@
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::time::SystemTime;
-//! use vitnum::{Client, Event};
+//! use vitnum::{Client, Content, Event};
 //!
 //! let client = Client::builder("https://vitnum.example.eu")
 //!     .key_env("VITNUM_KEY")
 //!     .build()?;
 //!
 //! let mut event = Event::new("claims-42-step-3", "claims-triage", "model.call", SystemTime::now());
-//! event.payload_hash = Some(vitnum::commitment(&[0x0b; 32], b"prompt and answer")?);
+//! event.content = Content::Hash(vitnum::commitment(&[0x0b; 32], b"prompt and answer")?);
 //!
 //! let receipt = client.send(&event).await?;
 //! println!("{} {}", receipt.sequence_num, receipt.event_hash);
@@ -33,7 +33,7 @@ mod jcs;
 mod mac;
 
 pub use client::{Builder, Client, Receipt};
-pub use error::{ArgError, Error};
-pub use event::{Event, OccurredAt};
+pub use error::{ArgError, Error, Reason, Source};
+pub use event::{Content, Event, OccurredAt};
 pub use jcs::canonical;
 pub use mac::{commitment, commitment_of, new_event_id};
