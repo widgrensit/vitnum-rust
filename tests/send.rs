@@ -2,7 +2,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{KEY, Reply, Server, builder, chain, event, ok, reply, shown};
+use common::{HASH, KEY, Reply, Server, builder, chain, event, ok, reply, shown};
 use serde_json::{Map, Value, json};
 use vitnum::{Client, Content, Error, Reason};
 
@@ -18,7 +18,7 @@ async fn created() {
     let receipt = result.unwrap();
     assert_eq!(receipt.event_id, "e1");
     assert_eq!(receipt.sequence_num, 7);
-    assert_eq!(receipt.event_hash, "abc");
+    assert_eq!(receipt.event_hash, HASH);
     assert_eq!(receipt.stream, None);
     assert_eq!(receipt.content_mode, None);
 
@@ -46,7 +46,7 @@ async fn created() {
 
 #[tokio::test]
 async fn stored_retry_gets_the_same_receipt() {
-    let body = r#"{"event_id":"e1","sequence_num":0,"event_hash":"abc","stream":"s","content_mode":"hashed","extra":1}"#;
+    let body = r#"{"event_id":"e1","sequence_num":0,"event_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","stream":"s","content_mode":"hashed","extra":1}"#;
     let (first, _) = send_to(vec![reply(201, body)]).await;
     let (again, _) = send_to(vec![reply(200, body)]).await;
     let receipt = again.unwrap();
@@ -57,9 +57,8 @@ async fn stored_retry_gets_the_same_receipt() {
 }
 
 #[tokio::test]
-async fn labels_that_are_not_strings_are_dropped() {
-    let body =
-        r#"{"event_id":"e1","sequence_num":1,"event_hash":"h","stream":5,"content_mode":null}"#;
+async fn null_labels_are_absent() {
+    let body = r#"{"event_id":"e1","sequence_num":1,"event_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","stream":null,"content_mode":null}"#;
     let receipt = send_to(vec![reply(201, body)]).await.0.unwrap();
     assert_eq!(receipt.stream, None);
     assert_eq!(receipt.content_mode, None);
@@ -67,21 +66,43 @@ async fn labels_that_are_not_strings_are_dropped() {
 
 #[tokio::test]
 async fn malformed_receipts() {
+    let h = HASH;
+    let long = "x".repeat(65);
     for body in [
-        "",
-        "not json",
-        "[]",
-        r#"{"sequence_num":1,"event_hash":"h"}"#,
-        r#"{"event_id":"e1","event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":1}"#,
-        r#"{"event_id":1,"sequence_num":1,"event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":-1,"event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":1.5,"event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":"1","event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":1,"event_hash":null}"#,
+        "".to_owned(),
+        "not json".to_owned(),
+        "[]".to_owned(),
+        format!(r#"{{"sequence_num":1,"event_hash":"{h}"}}"#),
+        r#"{"event_id":"e1","sequence_num":1}"#.to_owned(),
+        format!(r#"{{"event_id":"e1","event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":1,"sequence_num":1,"event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":"e2","sequence_num":1,"event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":-1,"event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":1.5,"event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":"1","event_hash":"{h}"}}"#),
+        r#"{"event_id":"e1","sequence_num":1,"event_hash":null}"#.to_owned(),
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{}"}}"#,
+            h.to_uppercase()
+        ),
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{}"}}"#,
+            &h[1..]
+        ),
+        format!(r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}0"}}"#),
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{}g"}}"#,
+            &h[1..]
+        ),
+        format!(r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}","stream":"a\u0001b"}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}","stream":""}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}","stream":5}}"#),
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}","content_mode":"{long}"}}"#
+        ),
     ] {
         for status in [200, 201] {
-            let (result, server) = send_to(vec![reply(status, body)]).await;
+            let (result, server) = send_to(vec![reply(status, &body)]).await;
             assert_eq!(
                 shown(&result),
                 "unavailable: malformed_receipt",
@@ -426,10 +447,10 @@ async fn deadline_bounds_a_slow_body() {
 
 #[test]
 fn receipt_for_mocks() {
-    let r = vitnum::Receipt::new("e1", 3, "h");
+    let r = vitnum::Receipt::new("e1", 3, HASH);
     assert_eq!(
         (r.event_id.as_str(), r.sequence_num, r.event_hash.as_str()),
-        ("e1", 3, "h")
+        ("e1", 3, HASH)
     );
     assert_eq!((r.stream, r.content_mode), (None, None));
 }

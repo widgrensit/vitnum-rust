@@ -274,7 +274,11 @@ impl Client {
             let timeout = self.timeout.min(left).max(Duration::from_millis(1));
             // One wall-clock limit for the whole attempt: connect, TLS, request
             // and every byte of the answer.
-            let step = match tokio::time::timeout(timeout, self.attempt(&auth, body.clone())).await
+            let step = match tokio::time::timeout(
+                timeout,
+                self.attempt(&auth, body.clone(), &event.event_id),
+            )
+            .await
             {
                 Ok(step) => step,
                 Err(elapsed) => {
@@ -305,7 +309,7 @@ impl Client {
         Some(value)
     }
 
-    async fn attempt(&self, auth: &HeaderValue, body: Vec<u8>) -> Step {
+    async fn attempt(&self, auth: &HeaderValue, body: Vec<u8>, event_id: &str) -> Step {
         let sent = self
             .http
             .post(&self.url)
@@ -321,7 +325,7 @@ impl Client {
         let status = response.status().as_u16();
         let wait = retry_after(response.headers().get(RETRY_AFTER));
         match limited(response).await {
-            Ok(body) => answer(status, wait, body.as_deref()),
+            Ok(body) => answer(status, wait, body.as_deref(), event_id),
             Err(e) => transport(e),
         }
     }
@@ -345,10 +349,10 @@ async fn limited(mut response: reqwest::Response) -> Result<Option<Vec<u8>>, req
     Ok(Some(body))
 }
 
-fn answer(status: u16, wait: Duration, body: Option<&[u8]>) -> Step {
+fn answer(status: u16, wait: Duration, body: Option<&[u8]>, sent: &str) -> Step {
     let result = match status {
         200 | 201 => {
-            receipt(&decoded(body)).ok_or_else(|| unavailable(Reason::MalformedReceipt, None))
+            receipt(&decoded(body), sent).ok_or_else(|| unavailable(Reason::MalformedReceipt, None))
         }
         401 => Err(Error::Unauthorized),
         409 => Err(Error::EventIdConflict),
@@ -447,14 +451,25 @@ fn inside(
         .is_some_and(|inner| hit(inner) || inside(inner, hit) || found(inner, hit))
 }
 
-fn receipt(map: &Map<String, Value>) -> Option<Receipt> {
-    let text = |name: &str| map.get(name).and_then(Value::as_str).map(str::to_owned);
+// A receipt for the event sent, or None: then the answer is malformed.
+fn receipt(map: &Map<String, Value>, sent: &str) -> Option<Receipt> {
+    let event_id = map.get("event_id")?.as_str()?;
+    let event_hash = map.get("event_hash")?.as_str()?;
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if event_id != sent || event_hash.len() != 64 || !event_hash.bytes().all(hex) {
+        return None;
+    }
+    let label = |name: &str| match map.get(name) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => clean(s).map(|s| Some(s.to_owned())),
+        Some(_) => None,
+    };
     Some(Receipt {
-        event_id: text("event_id")?,
+        event_id: event_id.to_owned(),
         sequence_num: map.get("sequence_num")?.as_u64()?,
-        event_hash: text("event_hash")?,
-        stream: text("stream"),
-        content_mode: text("content_mode"),
+        event_hash: event_hash.to_owned(),
+        stream: label("stream")?,
+        content_mode: label("content_mode")?,
     })
 }
 

@@ -96,7 +96,10 @@ pub enum Reason {
     Tls,
     /// Bad local configuration found at send time. Not retried.
     Config,
-    /// A 200 or 201 whose body is not a receipt.
+    /// A 200 or 201 whose body is not a receipt for the event sent: a
+    /// different `event_id`, an `event_hash` that is not 64 lowercase hex
+    /// digits, a `sequence_num` that is not an integer >= 0, a `stream` or
+    /// `content_mode` that is not 1-64 printable ASCII, or a body over 64 KiB.
     MalformedReceipt,
     /// The environment key was missing or invalid at send time; nothing was
     /// sent.

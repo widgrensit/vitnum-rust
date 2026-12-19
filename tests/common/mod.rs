@@ -45,7 +45,9 @@ pub fn ok() -> Reply {
     reply(201, RECEIPT)
 }
 
-pub const RECEIPT: &str = r#"{"event_id":"e1","sequence_num":7,"event_hash":"abc"}"#;
+pub const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+pub const RECEIPT: &str = r#"{"event_id":"e1","sequence_num":7,"event_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
 
 impl Reply {
     pub fn header(mut self, name: &str, value: &str) -> Self {
