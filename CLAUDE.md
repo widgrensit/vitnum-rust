@@ -20,5 +20,9 @@ stays small and dependency-light.
   sha2, getrandom and rustls (to recognise TLS errors). Add another only with
   a reason in the PR.
 - `rust-version` is the lowest Rust the locked dependencies allow; CI tests it.
+  Lower bounds in Cargo.toml are versions the code was tested with
+  (serde_json 1.0.55 is the first with `float_roundtrip` that builds).
 - Every change goes through a PR with fmt, clippy, tests, docs and cargo-deny
-  green. Publishing to crates.io is done by hand, not from CI.
+  green (`ci-ok` sums up every CI job). Publishing to crates.io is done by
+  hand, not from CI: bump `version` in Cargo.toml in a PR before each publish,
+  so the published version matches the release tag.

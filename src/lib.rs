@@ -9,8 +9,15 @@
 //!     .key_env("VITNUM_KEY")
 //!     .build()?;
 //!
-//! let mut event = Event::new("claims-42-step-3", "claims-triage", "model.call", SystemTime::now());
-//! event.content = Content::Hash(vitnum::commitment(&[0x0b; 32], b"prompt and answer")?);
+//! // A secret of at least 32 bytes that you keep, here as 64 hex digits.
+//! let secret = std::env::var("VITNUM_COMMITMENT_KEY")?;
+//! let commitment_key: Vec<u8> = (0..secret.len())
+//!     .step_by(2)
+//!     .map(|i| u8::from_str_radix(&secret[i..i + 2], 16))
+//!     .collect::<Result<_, _>>()?;
+//!
+//! let mut event = Event::new(vitnum::new_event_id(), "claims-triage", "model.call", SystemTime::now());
+//! event.content = Content::Hash(vitnum::commitment(&commitment_key, b"prompt and answer")?);
 //!
 //! let receipt = client.send(&event).await?;
 //! println!("{} {}", receipt.sequence_num, receipt.event_hash);
@@ -25,6 +32,11 @@
 //!
 //! Never put personal data in `event_id`, `kind`, `trace_id` or
 //! `parent_event_id`: they are hashed into the chain in the clear.
+//!
+//! The default `float_roundtrip` feature makes serde_json parse JSON text to
+//! the nearest double, as other languages do. Turned off, some decimals parse
+//! one bit off, and [`commitment_of`] over parsed JSON then differs from the
+//! other Vitnum clients.
 
 mod client;
 mod error;

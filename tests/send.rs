@@ -2,7 +2,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{KEY, Reply, Server, builder, chain, event, ok, reply, shown};
+use common::{HASH, KEY, Reply, Server, builder, chain, event, ok, reply, shown};
 use serde_json::{Map, Value, json};
 use vitnum::{Client, Content, Error, Reason};
 
@@ -18,7 +18,7 @@ async fn created() {
     let receipt = result.unwrap();
     assert_eq!(receipt.event_id, "e1");
     assert_eq!(receipt.sequence_num, 7);
-    assert_eq!(receipt.event_hash, "abc");
+    assert_eq!(receipt.event_hash, HASH);
     assert_eq!(receipt.stream, None);
     assert_eq!(receipt.content_mode, None);
 
@@ -28,7 +28,10 @@ async fn created() {
     assert_eq!(r.line(), "POST /v1/events HTTP/1.1");
     assert_eq!(r.header("authorization").unwrap(), format!("Bearer {KEY}"));
     assert_eq!(r.header("content-type").unwrap(), "application/json");
-    assert_eq!(r.header("user-agent").unwrap(), "vitnum-rust/0.1.0");
+    assert_eq!(
+        r.header("user-agent").unwrap(),
+        concat!("vitnum-rust/", env!("CARGO_PKG_VERSION"))
+    );
     let body: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(
         body,
@@ -43,7 +46,7 @@ async fn created() {
 
 #[tokio::test]
 async fn stored_retry_gets_the_same_receipt() {
-    let body = r#"{"event_id":"e1","sequence_num":0,"event_hash":"abc","stream":"s","content_mode":"hashed","extra":1}"#;
+    let body = r#"{"event_id":"e1","sequence_num":0,"event_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","stream":"s","content_mode":"hashed","extra":1}"#;
     let (first, _) = send_to(vec![reply(201, body)]).await;
     let (again, _) = send_to(vec![reply(200, body)]).await;
     let receipt = again.unwrap();
@@ -54,9 +57,8 @@ async fn stored_retry_gets_the_same_receipt() {
 }
 
 #[tokio::test]
-async fn labels_that_are_not_strings_are_dropped() {
-    let body =
-        r#"{"event_id":"e1","sequence_num":1,"event_hash":"h","stream":5,"content_mode":null}"#;
+async fn null_labels_are_absent() {
+    let body = r#"{"event_id":"e1","sequence_num":1,"event_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","stream":null,"content_mode":null}"#;
     let receipt = send_to(vec![reply(201, body)]).await.0.unwrap();
     assert_eq!(receipt.stream, None);
     assert_eq!(receipt.content_mode, None);
@@ -64,21 +66,43 @@ async fn labels_that_are_not_strings_are_dropped() {
 
 #[tokio::test]
 async fn malformed_receipts() {
+    let h = HASH;
+    let long = "x".repeat(65);
     for body in [
-        "",
-        "not json",
-        "[]",
-        r#"{"sequence_num":1,"event_hash":"h"}"#,
-        r#"{"event_id":"e1","event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":1}"#,
-        r#"{"event_id":1,"sequence_num":1,"event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":-1,"event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":1.5,"event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":"1","event_hash":"h"}"#,
-        r#"{"event_id":"e1","sequence_num":1,"event_hash":null}"#,
+        "".to_owned(),
+        "not json".to_owned(),
+        "[]".to_owned(),
+        format!(r#"{{"sequence_num":1,"event_hash":"{h}"}}"#),
+        r#"{"event_id":"e1","sequence_num":1}"#.to_owned(),
+        format!(r#"{{"event_id":"e1","event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":1,"sequence_num":1,"event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":"e2","sequence_num":1,"event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":-1,"event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":1.5,"event_hash":"{h}"}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":"1","event_hash":"{h}"}}"#),
+        r#"{"event_id":"e1","sequence_num":1,"event_hash":null}"#.to_owned(),
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{}"}}"#,
+            h.to_uppercase()
+        ),
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{}"}}"#,
+            &h[1..]
+        ),
+        format!(r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}0"}}"#),
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{}g"}}"#,
+            &h[1..]
+        ),
+        format!(r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}","stream":"a\u0001b"}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}","stream":""}}"#),
+        format!(r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}","stream":5}}"#),
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{h}","content_mode":"{long}"}}"#
+        ),
     ] {
         for status in [200, 201] {
-            let (result, server) = send_to(vec![reply(status, body)]).await;
+            let (result, server) = send_to(vec![reply(status, &body)]).await;
             assert_eq!(
                 shown(&result),
                 "unavailable: malformed_receipt",
@@ -326,6 +350,122 @@ async fn huge_deadline() {
     assert_eq!(server.requests().len(), 2);
 }
 
+fn padded(json: &str, len: usize) -> String {
+    format!("{json}{}", " ".repeat(len - json.len()))
+}
+
+#[tokio::test]
+async fn bodies_up_to_64_kib_are_read() {
+    let (result, _) = send_to(vec![reply(201, &padded(common::RECEIPT, 64 * 1024))]).await;
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn larger_bodies_are_not_read() {
+    let big = padded(common::RECEIPT, 64 * 1024 + 1);
+    let (result, server) = send_to(vec![reply(201, &big)]).await;
+    assert_eq!(shown(&result), "unavailable: malformed_receipt");
+    assert_eq!(server.requests().len(), 1);
+
+    let mut raw = b"HTTP/1.1 200 X\r\nconnection: close\r\n\r\n".to_vec();
+    raw.extend_from_slice(big.as_bytes());
+    let (result, server) = send_to(vec![Reply::Raw(raw)]).await;
+    assert_eq!(shown(&result), "unavailable: malformed_receipt");
+    assert_eq!(server.requests().len(), 1);
+
+    let refusal = padded(r#"{"error":"nope"}"#, 1 << 20);
+    let (result, _) = send_to(vec![reply(404, &refusal)]).await;
+    assert_eq!(shown(&result), "refused: 404 unknown");
+
+    let busy = reply(503, &refusal).header("retry-after", "0");
+    let (result, server) = send_to(vec![busy, ok()]).await;
+    assert!(result.is_ok());
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn server_text_is_checked() {
+    let long = "x".repeat(65);
+    for (status, body, want) in [
+        (
+            400,
+            r#"{"error":"invalid_event","field":"a b","code":"c"}"#.to_owned(),
+            "refused: 400 unknown",
+        ),
+        (
+            400,
+            r#"{"error":"invalid_event","field":"f","code":"\u00e5"}"#.to_owned(),
+            "invalid event: f: unknown",
+        ),
+        (
+            404,
+            format!(r#"{{"error":"{long}"}}"#),
+            "refused: 404 unknown",
+        ),
+        (
+            404,
+            r#"{"error":"a\nb"}"#.to_owned(),
+            "refused: 404 unknown",
+        ),
+        (
+            404,
+            r#"{"error":"not_found"}"#.to_owned(),
+            "refused: 404 not_found",
+        ),
+    ] {
+        let (result, _) = send_to(vec![reply(status, &body)]).await;
+        assert_eq!(shown(&result), want, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn retry_after_two_seconds_is_retried() {
+    let start = Instant::now();
+    let busy = reply(429, "").header("retry-after", " 2 ");
+    let (result, server) = send_to(vec![busy, ok()]).await;
+    assert!(result.is_ok());
+    assert_eq!(server.requests().len(), 2);
+    assert!(start.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn deadline_bounds_a_slow_body() {
+    let server = Server::start(vec![Reply::Dribble]).await;
+    let client = builder(&server.url())
+        .deadline(Duration::from_millis(600))
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let err = client.send(&event()).await.unwrap_err();
+    assert_eq!(err.reason(), Some(Reason::Timeout));
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn receipt_for_mocks() {
+    let r = vitnum::Receipt::new("e1", 3, HASH);
+    assert_eq!(
+        (r.event_id.as_str(), r.sequence_num, r.event_hash.as_str()),
+        ("e1", 3, HASH)
+    );
+    assert_eq!((r.stream, r.content_mode), (None, None));
+}
+
+#[test]
+fn builder_debug_hides_user_info_and_query() {
+    let b = Client::builder("https://user:secret@h/base?token=abc#frag").key(KEY);
+    let shown = format!("{b:?}");
+    assert!(
+        !shown.contains("secret") && !shown.contains("abc") && !shown.contains(KEY),
+        "{shown}"
+    );
+    assert!(shown.contains("https://h/base"), "{shown}");
+}
+
 #[tokio::test]
 async fn base_path_is_kept() {
     let server = Server::start(vec![ok()]).await;
@@ -471,6 +611,10 @@ async fn key_is_never_printed() {
     let gone = builder("http://127.0.0.1:1").attempts(1).build().unwrap();
     let err = gone.send(&event()).await.unwrap_err();
     assert!(!format!("{err:?} {}", chain(&err)).contains(KEY));
+    assert!(
+        !format!("{err:?}").contains("/v1/events"),
+        "the cause holds no URL"
+    );
 }
 
 #[test]

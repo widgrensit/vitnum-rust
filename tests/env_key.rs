@@ -1,6 +1,7 @@
 mod common;
 
-use common::{Server, event, ok};
+use common::{KEY, Server, builder, event, ok, reply};
+use std::time::{Duration, Instant};
 use vitnum::{Client, Error, Reason};
 
 // Changing the environment while another thread reads it is undefined
@@ -64,4 +65,78 @@ async fn env_key() {
         Some(Reason::KeyUnavailable)
     );
     assert_eq!(server.requests().len(), 2);
+
+    proxies().await;
+}
+
+const PROXY_VARS: [&str; 8] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+fn clear_proxies() {
+    for name in PROXY_VARS {
+        unsafe { std::env::remove_var(name) };
+    }
+}
+
+fn set_proxies(names: &[&str], value: &str) {
+    clear_proxies();
+    for name in names {
+        unsafe { std::env::set_var(name, value) };
+    }
+}
+
+async fn proxies() {
+    // An http URL (loopback only) never goes through a proxy, so the key is
+    // never sent in clear text to one.
+    let proxy = Server::start(vec![ok()]).await;
+    let server = Server::start(vec![ok()]).await;
+    set_proxies(
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+        &proxy.url(),
+    );
+    let client = builder(&server.url()).build().unwrap();
+    client.send(&event()).await.unwrap();
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(proxy.connections(), 0);
+
+    // An https URL still uses the proxy, through CONNECT, and the key stays
+    // inside the tunnel.
+    let proxy = Server::start(vec![reply(502, "")]).await;
+    set_proxies(&["HTTPS_PROXY"], &proxy.url());
+    let client = builder("https://vitnum.example.eu")
+        .attempts(1)
+        .build()
+        .unwrap();
+    let err = client.send(&event()).await.unwrap_err();
+    assert_eq!(err.reason(), Some(Reason::Connection));
+    let seen = proxy.requests();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].line().starts_with("CONNECT vitnum.example.eu:443 "),
+        "{}",
+        seen[0].line()
+    );
+    assert!(!seen[0].head.contains(KEY));
+
+    // A proxy scheme the client cannot speak is bad configuration: not retried.
+    for scheme in ["socks5", "socks4"] {
+        set_proxies(&["ALL_PROXY"], &format!("{scheme}://127.0.0.1:9"));
+        let client = builder("https://vitnum.example.eu").build().unwrap();
+        let start = Instant::now();
+        let err = client.send(&event()).await.unwrap_err();
+        assert_eq!(err.reason(), Some(Reason::Config), "{scheme}: {err:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "{scheme} was retried"
+        );
+    }
+    clear_proxies();
 }

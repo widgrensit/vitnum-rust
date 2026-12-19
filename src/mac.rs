@@ -14,10 +14,10 @@ const MIN_KEY: usize = 32;
 ///
 /// # Errors
 ///
-/// A key shorter than 32 bytes.
+/// [`ArgError::what`] is `commitment_key` for a key shorter than 32 bytes.
 pub fn commitment(key: &[u8], data: &[u8]) -> Result<String, ArgError> {
     if key.len() < MIN_KEY {
-        return Err(ArgError::new("commitment key shorter than 32 bytes"));
+        return Err(ArgError::new("commitment_key"));
     }
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
     mac.update(data);
@@ -63,7 +63,10 @@ mod tests {
 
     #[test]
     fn short_key() {
-        assert!(commitment(&[0; 31], b"x").is_err());
+        assert_eq!(
+            commitment(&[0; 31], b"x").unwrap_err().what(),
+            "commitment_key"
+        );
         assert!(commitment(&[0; 32], b"x").is_ok());
     }
 

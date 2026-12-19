@@ -10,7 +10,11 @@ use serde_json::{Map, Value};
 ///
 /// Never put personal data in `event_id`, `kind`, `trace_id` or
 /// `parent_event_id`: they are hashed into the chain in the clear.
+///
+/// Make one with [`Event::new`] and set the optional fields after it; the
+/// struct may gain fields.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Event {
     /// Your id for the event, the same on every retry. See [`new_event_id`](crate::new_event_id).
     pub event_id: String,

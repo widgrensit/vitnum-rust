@@ -61,7 +61,7 @@ async fn hostname_mismatch_refused() {
 #[test]
 fn bad_root_pem() {
     let garbage = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-    for pem in ["", "not a pem", garbage] {
+    for pem in ["", "  \n", "not a pem", garbage] {
         let err = builder("https://h").add_root_pem(pem).build().unwrap_err();
         assert_eq!(err.what(), "root_pem", "{pem:?}");
     }
