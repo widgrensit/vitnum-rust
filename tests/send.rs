@@ -128,6 +128,55 @@ async fn conflict() {
 }
 
 #[tokio::test]
+async fn a_conflict_names_its_code() {
+    for (body, shown_as) in [
+        (r#"{"error":"event_id_conflict"}"#, "event id conflict"),
+        (r#"{"error":5}"#, "event id conflict"),
+        (r#"{"error":"source_closed"}"#, "refused: 409 source_closed"),
+        (
+            r#"{"error":"source_seq_conflict"}"#,
+            "refused: 409 source_seq_conflict",
+        ),
+    ] {
+        let (result, server) = send_to(vec![reply(409, body)]).await;
+        assert_eq!(shown(&result), shown_as, "{body}");
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_receipt_carries_the_heartbeat_interval() {
+    let with = |v: &str| {
+        format!(
+            r#"{{"event_id":"e1","sequence_num":1,"event_hash":"{HASH}","heartbeat_interval":{v}}}"#
+        )
+    };
+    for (value, interval) in [("1", Some(1)), ("86400", Some(86400)), ("null", None)] {
+        let receipt = send_to(vec![reply(201, &with(value))]).await.0.unwrap();
+        assert_eq!(receipt.heartbeat_interval, interval, "{value}");
+    }
+    let receipt = send_to(vec![ok()]).await.0.unwrap();
+    assert_eq!(receipt.heartbeat_interval, None);
+    for value in ["0", "86401", "-1", "1.5", r#""60""#, "[]", "4294967297"] {
+        let (result, _) = send_to(vec![reply(201, &with(value))]).await;
+        assert_eq!(shown(&result), "unavailable: malformed_receipt", "{value}");
+    }
+}
+
+#[tokio::test]
+async fn reserved_kinds_are_not_sent() {
+    let server = Server::start(vec![ok()]).await;
+    let client = builder(&server.url()).build().unwrap();
+    for kind in ["vitnum.heartbeat", "vitnum.source_closed", "vitnum.x"] {
+        let mut e = event();
+        e.kind = kind.to_owned();
+        let result = client.send(&e).await;
+        assert_eq!(shown(&result), "invalid event: kind: reserved_kind");
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn invalid_event() {
     let body = r#"{"error":"invalid_event","field":"occurred_at","code":"not_rfc3339"}"#;
     let (result, server) = send_to(vec![reply(400, body)]).await;
@@ -659,6 +708,7 @@ fn errors_display() {
         Reason::Config,
         Reason::MalformedReceipt,
         Reason::KeyUnavailable,
+        Reason::SourceClosed,
     ]
     .iter()
     .map(|r| r.as_str())
@@ -675,7 +725,8 @@ fn errors_display() {
             "tls",
             "config",
             "malformed_receipt",
-            "key_unavailable"
+            "key_unavailable",
+            "source_closed"
         ]
     );
     assert_eq!(Reason::Tls.to_string(), "tls");

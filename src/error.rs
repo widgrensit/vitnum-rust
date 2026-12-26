@@ -16,14 +16,19 @@ pub enum Error {
     Unauthorized,
     /// The server holds a different event under this `event_id` (409).
     EventIdConflict,
-    /// The server refused one field of the event (400 `invalid_event`).
+    /// The server refused one field of the event (400 `invalid_event`), or
+    /// the client refused it before sending: `kind` with code `reserved_kind`
+    /// for a kind starting `vitnum.`, or `ai_system` with code
+    /// `other_ai_system` for an event a [`NumberedSource`](crate::NumberedSource) does not
+    /// send for.
     InvalidEvent {
         /// The field the server named.
         field: String,
         /// The server's reason code.
         code: String,
     },
-    /// Any other answer that retrying cannot change, redirects included.
+    /// Any other answer that retrying cannot change, redirects included, such
+    /// as 409 `source_closed`.
     Refused {
         /// The HTTP status.
         status: u16,
@@ -104,6 +109,8 @@ pub enum Reason {
     /// The environment key was missing or invalid at send time; nothing was
     /// sent.
     KeyUnavailable,
+    /// The [`NumberedSource`](crate::NumberedSource) is closed; nothing was sent.
+    SourceClosed,
 }
 
 impl Reason {
@@ -120,6 +127,7 @@ impl Reason {
             Reason::Config => "config",
             Reason::MalformedReceipt => "malformed_receipt",
             Reason::KeyUnavailable => "key_unavailable",
+            Reason::SourceClosed => "source_closed",
         }
     }
 }

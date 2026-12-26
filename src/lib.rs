@@ -30,6 +30,10 @@
 //! each time and the server never records the event twice. Retries stop at the
 //! deadline. Anything else is returned as it is; redirects are not followed.
 //!
+//! To let the server tell a lost event from one that never happened, send
+//! through a [`NumberedSource`]: it numbers each event, sends heartbeats
+//! while it is quiet, and `vitnum.source_closed` when closed.
+//!
 //! Never put personal data in `event_id`, `kind`, `trace_id` or
 //! `parent_event_id`: they are hashed into the chain in the clear.
 //!
@@ -43,9 +47,11 @@ mod error;
 mod event;
 mod jcs;
 mod mac;
+mod source;
 
 pub use client::{Builder, Client, Receipt};
 pub use error::{ArgError, Error, Reason, Source};
 pub use event::{Content, Event, OccurredAt};
 pub use jcs::canonical;
 pub use mac::{commitment, commitment_of, new_event_id};
+pub use source::NumberedSource;
