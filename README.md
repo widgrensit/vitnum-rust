@@ -36,6 +36,33 @@ send and not kept in the client. `content` is `Content::None` (only the fact
 that the event happened is recorded), `Content::Payload` (sent as it is) or
 `Content::Hash`.
 
+## Numbered sources
+
+A chain shows what reached the server, not what was sent. Send through a
+`NumberedSource` and the server can tell an event that was lost from one
+that never happened:
+
+```rust
+use vitnum::NumberedSource;
+
+let source = NumberedSource::new(client, "claims-triage");
+let receipt = source.send(&event).await?;
+// ...
+source.close().await?;
+```
+
+The source makes a random id and numbers each event 1, 2, 3 and so on. A
+retry with the same `event_id` keeps its number. A number whose event the
+server refused (a 4xx) is sent again as `vitnum.refused`, so the chain shows
+a refusal there and not a gap. When the AI system has a heartbeat interval,
+which each receipt carries, the source sends `vitnum.heartbeat` after that
+long without an event; one that does not arrive is sent again with the same
+number. `close` sends what still waits, then `vitnum.source_closed`. Drop it
+without closing and the server reports the source silent.
+
+Kinds starting `vitnum.` are the source's own and are refused in `send`. One
+source sends for one AI system; make one per system.
+
 ## Content as a commitment
 
 `commitment(key, bytes)` is the HMAC-SHA256 of the bytes under a key of at

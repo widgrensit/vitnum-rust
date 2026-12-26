@@ -21,6 +21,7 @@ const MAX_WAIT: Duration = Duration::from_millis(2000);
 const BACKOFF: Duration = Duration::from_millis(250);
 const JITTER_MS: u32 = 250;
 const MAX_BODY: usize = 64 * 1024;
+const MAX_INTERVAL: u64 = 86_400;
 
 #[derive(Clone)]
 enum Key {
@@ -210,6 +211,9 @@ pub struct Receipt {
     pub stream: Option<String>,
     /// How the content was recorded, when the server says.
     pub content_mode: Option<String>,
+    /// The AI system's heartbeat interval in seconds, 1 to 86400, as it is
+    /// now, even on the receipt for a retry. `None` when it has none.
+    pub heartbeat_interval: Option<u32>,
 }
 
 impl Receipt {
@@ -225,6 +229,7 @@ impl Receipt {
             event_hash: event_hash.into(),
             stream: None,
             content_mode: None,
+            heartbeat_interval: None,
         }
     }
 }
@@ -257,11 +262,24 @@ impl Client {
     ///
     /// See [`Error`]. An environment key that is missing or invalid at send
     /// time gives `Unavailable` with reason `key_unavailable`, and nothing is
-    /// sent.
+    /// sent. A kind starting `vitnum.` is kept for a [`NumberedSource`]'s own
+    /// events and gives `InvalidEvent` with field `kind` and code
+    /// `reserved_kind`.
+    ///
+    /// [`NumberedSource`]: crate::NumberedSource
     pub async fn send(&self, event: &Event) -> Result<Receipt, Error> {
+        own_kind(&event.kind)?;
         let body = event
             .body()
             .map_err(|e| unavailable(Reason::Config, Some(Arc::new(e))))?;
+        self.post(body, &event.event_id).await
+    }
+
+    pub(crate) fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    pub(crate) async fn post(&self, body: Vec<u8>, event_id: &str) -> Result<Receipt, Error> {
         let auth = self
             .bearer()
             .ok_or_else(|| unavailable(Reason::KeyUnavailable, None))?;
@@ -274,17 +292,15 @@ impl Client {
             let timeout = self.timeout.min(left).max(Duration::from_millis(1));
             // One wall-clock limit for the whole attempt: connect, TLS, request
             // and every byte of the answer.
-            let step = match tokio::time::timeout(
-                timeout,
-                self.attempt(&auth, body.clone(), &event.event_id),
-            )
-            .await
-            {
-                Ok(step) => step,
-                Err(elapsed) => {
-                    Step::Retry(Reason::Timeout, Some(Arc::new(elapsed)), BACKOFF + jitter())
-                }
-            };
+            let step =
+                match tokio::time::timeout(timeout, self.attempt(&auth, body.clone(), event_id))
+                    .await
+                {
+                    Ok(step) => step,
+                    Err(elapsed) => {
+                        Step::Retry(Reason::Timeout, Some(Arc::new(elapsed)), BACKOFF + jitter())
+                    }
+                };
             match step {
                 Step::Done(result) => return result,
                 Step::Retry(reason, source, wait) => {
@@ -355,7 +371,12 @@ fn answer(status: u16, wait: Duration, body: Option<&[u8]>, sent: &str) -> Step 
             receipt(&decoded(body), sent).ok_or_else(|| unavailable(Reason::MalformedReceipt, None))
         }
         401 => Err(Error::Unauthorized),
-        409 => Err(Error::EventIdConflict),
+        409 => match refused(409, &decoded(body)) {
+            Error::Refused { code, .. } if code != "event_id_conflict" && code != UNKNOWN => {
+                Err(Error::Refused { status: 409, code })
+            }
+            _ => Err(Error::EventIdConflict),
+        },
         400 => {
             let map = decoded(body);
             match (map.get("error"), map.get("field"), map.get("code")) {
@@ -464,13 +485,32 @@ fn receipt(map: &Map<String, Value>, sent: &str) -> Option<Receipt> {
         Some(Value::String(s)) => clean(s).map(|s| Some(s.to_owned())),
         Some(_) => None,
     };
+    let heartbeat_interval = match map.get("heartbeat_interval") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| (1..=MAX_INTERVAL).contains(n))
+                .and_then(|n| u32::try_from(n).ok())?,
+        ),
+    };
     Some(Receipt {
         event_id: event_id.to_owned(),
         sequence_num: map.get("sequence_num")?.as_u64()?,
         event_hash: event_hash.to_owned(),
         stream: label("stream")?,
         content_mode: label("content_mode")?,
+        heartbeat_interval,
     })
+}
+
+pub(crate) fn own_kind(kind: &str) -> Result<(), Error> {
+    if kind.starts_with("vitnum.") {
+        return Err(Error::InvalidEvent {
+            field: "kind".to_owned(),
+            code: "reserved_kind".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn decoded(body: Option<&[u8]>) -> Map<String, Value> {
@@ -499,7 +539,7 @@ fn refused(status: u16, map: &Map<String, Value>) -> Error {
     }
 }
 
-fn unavailable(reason: Reason, source: Option<Source>) -> Error {
+pub(crate) fn unavailable(reason: Reason, source: Option<Source>) -> Error {
     Error::Unavailable { reason, source }
 }
 

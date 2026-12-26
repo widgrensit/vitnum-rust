@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -84,35 +85,63 @@ impl Request {
     }
 }
 
+/// Answers a posted JSON body.
+pub type Answer = Arc<dyn Fn(&Value) -> Reply + Send + Sync>;
+
+enum Replies {
+    List(Vec<Reply>),
+    By(Answer),
+}
+
+impl Replies {
+    fn pick(&self, n: usize, body: &[u8]) -> Reply {
+        match self {
+            Replies::List(list) => list[n.min(list.len() - 1)].clone(),
+            Replies::By(answer) => answer(&serde_json::from_slice(body).unwrap_or(Value::Null)),
+        }
+    }
+}
+
 /// A one-request-per-connection HTTP/1.1 server answering the n-th request
-/// with the n-th reply, repeating the last one.
+/// with the n-th reply, repeating the last one, or by a function of the body.
 pub struct Server {
     pub addr: SocketAddr,
     scheme: &'static str,
     requests: Arc<Mutex<Vec<Request>>>,
     connections: Arc<AtomicUsize>,
+    replies: Arc<Mutex<Replies>>,
 }
 
 impl Server {
     pub async fn start(replies: Vec<Reply>) -> Server {
-        Self::run(replies, None).await
+        Self::run(Replies::List(replies), None).await
     }
 
     pub async fn start_tls(replies: Vec<Reply>, tls: TlsAcceptor) -> Server {
-        Self::run(replies, Some(tls)).await
+        Self::run(Replies::List(replies), Some(tls)).await
     }
 
-    async fn run(replies: Vec<Reply>, tls: Option<TlsAcceptor>) -> Server {
+    pub async fn answering(answer: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> Server {
+        Self::run(Replies::By(Arc::new(answer)), None).await
+    }
+
+    /// Answer from now on by this function.
+    pub fn answer(&self, answer: impl Fn(&Value) -> Reply + Send + Sync + 'static) {
+        *self.replies.lock().unwrap() = Replies::By(Arc::new(answer));
+    }
+
+    async fn run(replies: Replies, tls: Option<TlsAcceptor>) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Server {
             addr: listener.local_addr().unwrap(),
             scheme: if tls.is_some() { "https" } else { "http" },
             requests: Arc::default(),
             connections: Arc::default(),
+            replies: Arc::new(Mutex::new(replies)),
         };
         let requests = server.requests.clone();
         let connections = server.connections.clone();
-        let replies = Arc::new(replies);
+        let replies = server.replies.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
@@ -148,22 +177,42 @@ impl Server {
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
+
+    /// The posted bodies, in the order they came.
+    pub fn bodies(&self) -> Vec<Value> {
+        self.requests()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap_or(Value::Null))
+            .collect()
+    }
+}
+
+/// A 201 receipt for the posted event, with this heartbeat interval.
+pub fn receipt(body: &Value, interval: Option<u32>) -> Reply {
+    let receipt = json!({
+        "event_id": body["event_id"],
+        "sequence_num": 1,
+        "event_hash": HASH,
+        "heartbeat_interval": interval,
+    });
+    reply(201, &receipt.to_string())
 }
 
 async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     requests: &Mutex<Vec<Request>>,
-    replies: &[Reply],
+    replies: &Mutex<Replies>,
 ) {
     let Some(request) = read(&mut stream).await else {
         return;
     };
-    let n = {
+    let reply = {
         let mut all = requests.lock().unwrap();
+        let reply = replies.lock().unwrap().pick(all.len(), &request.body);
         all.push(request);
-        all.len() - 1
+        reply
     };
-    match &replies[n.min(replies.len() - 1)] {
+    match &reply {
         Reply::Drop => {}
         Reply::Truncated => {
             let head = "HTTP/1.1 201 X\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{";
